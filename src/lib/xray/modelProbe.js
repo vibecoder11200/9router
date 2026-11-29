@@ -42,13 +42,15 @@ export function buildModelProbeBody(modelInfo) {
  * Bound a model probe by timeoutMs. On timeout the rejection propagates to
  * the filter's per-config catch (config marked failed with "Probe timed
  * out ..."), freeing the worker instead of letting a slow-generating model
- * hold it indefinitely. The abandoned upstream request dies with the
- * caller's teardown: spawn mode kills its temp xray in `finally`; api-mode
- * swaps or removes the worker's outbound on the next probe / at job stop.
- * A late rejection of the losing promise is swallowed so it can never
- * surface as an unhandled rejection after the race settles.
+ * hold it indefinitely. `onTimeout` lets the caller kill the LOSING request
+ * (e.g. abort the probe's AbortController feeding handleChatCore's abortSignal)
+ * so a hung upstream cannot linger holding the pending slot and a socket —
+ * previously the abandoned handleChatCore ran on until the usage tracker's
+ * 60s force-stop cleared its pending entry. A late rejection of the losing
+ * promise is swallowed so it can never surface as an unhandled rejection
+ * after the race settles.
  */
-export function withProbeTimeout(probePromise, timeoutMs, label = "") {
+export function withProbeTimeout(probePromise, timeoutMs, label = "", onTimeout = null) {
   if (!(Number(timeoutMs) > 0)) return probePromise;
   probePromise.catch(() => {});
   let timer = null;
@@ -57,7 +59,10 @@ export function withProbeTimeout(probePromise, timeoutMs, label = "") {
     new Promise((_, reject) => {
       const err = new Error(`Probe timed out after ${timeoutMs}ms${label ? ` (${label})` : ""}`);
       err.name = "TimeoutError";
-      timer = setTimeout(() => reject(err), timeoutMs);
+      timer = setTimeout(() => {
+        try { onTimeout?.(); } catch { /* abort hook must not mask the timeout rejection */ }
+        reject(err);
+      }, timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
 }

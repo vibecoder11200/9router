@@ -967,6 +967,10 @@ export async function testSingleConfigWithModel(configId, { model: modelStr, tim
       },
     };
     const settings = await getSettings();
+    // Kill the losing probe request at the deadline: without the abort, a
+    // hung upstream kept the abandoned handleChatCore (and its pending
+    // usage slot) alive until the tracker's 60s force-stop.
+    const probeAbort = new AbortController();
     const result = await withProbeTimeout(handleChatCore({
       body: buildModelProbeBody(modelInfo),
       modelInfo,
@@ -995,7 +999,8 @@ export async function testSingleConfigWithModel(configId, { model: modelStr, tim
       pxpipeTransform: null,
       providerThinking: null,
       sourceFormatOverride: "openai",
-    }), timeoutMs, "spawn");
+      abortSignal: probeAbort.signal,
+    }), timeoutMs, "spawn", { onTimeout: () => probeAbort.abort() });
 
     const latencyMs = Date.now() - startedAt;
     if (!result.success) {
@@ -1147,6 +1152,7 @@ async function probeModelViaChatCore(modelInfo, socksUri, timeoutMs, { freeChatP
   };
   const settings = await getSettings();
   const startedAt = Date.now();
+  const probeAbort = new AbortController();
   const result = await withProbeTimeout(handleChatCore({
     body: buildModelProbeBody(modelInfo),
     modelInfo,
@@ -1175,7 +1181,8 @@ async function probeModelViaChatCore(modelInfo, socksUri, timeoutMs, { freeChatP
     pxpipeTransform: null,
     providerThinking: null,
     sourceFormatOverride: "openai",
-  }), timeoutMs, "api");
+    abortSignal: probeAbort.signal,
+  }), timeoutMs, "api", { onTimeout: () => probeAbort.abort() });
   if (!result.success) {
     return { ok: false, status: result.status || 502, error: result.error || "probe failed" };
   }

@@ -68,4 +68,154 @@ describe("getActiveRequests — connection-less providers", () => {
       db.trackPendingRequest("m-b", "p2", undefined, false);
     }
   });
+
+  // Regression: a finish used to clearTimeout unconditionally, so with two
+  // concurrent same-key requests the FIRST finish killed the safety timer of
+  // the still-running sibling — if that sibling never finished (probe timeout
+  // abandonment, stalled stream) the pending entry stayed active forever and
+  // the usage topology kept animating with no requests.
+  it("re-arms the force-stop timer when a sibling finishes first", async () => {
+    vi.useFakeTimers();
+    try {
+      db.trackPendingRequest("m-c", "p3", undefined, true); // A arms
+      db.trackPendingRequest("m-c", "p3", undefined, true); // B re-arms
+      db.trackPendingRequest("m-c", "p3", undefined, false); // A finishes; B still in flight
+      await vi.advanceTimersByTimeAsync(61_000);
+      const { activeRequests } = await db.getActiveRequests();
+      expect(activeRequests.find((a) => a.provider === "p3")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      db.trackPendingRequest("m-c", "p3", undefined, false);
+    }
+  });
+
+  // Regression: getUsageStats built activeRequests from byAccount only while
+  // the SSE quick push used getActiveRequests (with the byModel free fallback).
+  // Every "update" event therefore delivered two contradictory SSE messages,
+  // flapping the topology's active set so its 60s force-stop never settled.
+  it("getUsageStats agrees with getActiveRequests on activeRequests", async () => {
+    db.trackPendingRequest("mimo-v2.5-free", "opencode", undefined, true);
+    try {
+      const quick = await db.getActiveRequests();
+      const full = await db.getUsageStats("24h");
+      expect(full.activeRequests.find((a) => a.provider === "opencode")).toBeDefined();
+      expect(full.activeRequests).toEqual(quick.activeRequests);
+    } finally {
+      db.trackPendingRequest("mimo-v2.5-free", "opencode", undefined, false);
+    }
+  });
+
+  // M1 regression: the force-stop timeout must delete the connection-scoped
+  // slice AND the emptied byAccount parent object (not leave a {key: 0} shell).
+  it("force-stop deletes the connection slice and the emptied parent account", async () => {
+    vi.useFakeTimers();
+    try {
+      db.trackPendingRequest("m-d", "p4", "conn-9", true);
+      await vi.advanceTimersByTimeAsync(61_000);
+      const full = await db.getUsageStats("24h");
+      expect(full.pending.byModel["m-d (p4)"]).toBeUndefined();
+      expect(full.pending.byAccount["conn-9"]).toBeUndefined();
+      expect(await db.getActiveRequests()).toMatchObject({ activeRequests: [] });
+    } finally {
+      vi.useRealTimers();
+      db.trackPendingRequest("m-d", "p4", "conn-9", false);
+    }
+  });
+
+  // M1 regression: two accounts sharing one modelKey — each timer cleans only
+  // its OWN slice. The byModel slice is deleted wholesale by the first timeout
+  // (force-stop is deliberately blunt), but the surviving sibling's byAccount
+  // row must not be collateral damage before its own timer fires.
+  it("force-stop cleans slices per connection without collateral damage", async () => {
+    vi.useFakeTimers();
+    try {
+      db.trackPendingRequest("m-e", "p5", "conn-a", true);
+      await vi.advanceTimersByTimeAsync(30_000);
+      db.trackPendingRequest("m-e", "p5", "conn-b", true);
+      await vi.advanceTimersByTimeAsync(31_000); // conn-a deadline reached
+      const full = await db.getUsageStats("24h");
+      expect(full.pending.byAccount["conn-a"]).toBeUndefined();
+      expect(full.pending.byAccount["conn-b"]?.["m-e (p5)"]).toBe(1);
+      const { activeRequests } = await db.getActiveRequests();
+      expect(activeRequests.filter((a) => a.provider === "p5")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(30_000); // conn-b deadline reached
+      const after = await db.getUsageStats("24h");
+      expect(after.pending.byAccount["conn-b"]).toBeUndefined();
+      expect(after.pending.byModel["m-e (p5)"]).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      db.trackPendingRequest("m-e", "p5", "conn-a", false);
+      db.trackPendingRequest("m-e", "p5", "conn-b", false);
+    }
+  });
+
+  // H1 regression: release is idempotent — a double finish (flush + client
+  // disconnect racing) must not underflow the shared counter into the
+  // sibling's slot and strand it with no safety timer.
+  it("release token absorbs a double finish without eating the sibling slot", async () => {
+    vi.useFakeTimers();
+    try {
+      const releaseA = db.trackPendingRequest("m-f", "p6", undefined, true);
+      const releaseB = db.trackPendingRequest("m-f", "p6", undefined, true);
+      releaseA();
+      releaseA(); // double finish — must be a no-op
+      const during = await db.getActiveRequests();
+      expect(during.activeRequests.find((a) => a.provider === "p6")?.count).toBe(1);
+      releaseB();
+      const after = await db.getActiveRequests();
+      expect(after.activeRequests.find((a) => a.provider === "p6")).toBeUndefined();
+      // No lingering timer may resurrect the entry later.
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect((await db.getActiveRequests()).activeRequests).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A finish arriving after the force-stop already deleted the slice must not
+  // resurrect it or drive any counter negative.
+  it("late finish after force-stop does not resurrect the entry", async () => {
+    vi.useFakeTimers();
+    try {
+      const release = db.trackPendingRequest("m-g", "p7", undefined, true);
+      await vi.advanceTimersByTimeAsync(61_000);
+      release();
+      const full = await db.getUsageStats("24h");
+      expect(full.pending.byModel["m-g (p7)"]).toBeUndefined();
+      expect(full.activeRequests).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Finish-without-start on an empty key must stay a no-op (no phantom
+  // entries, no negative counts).
+  it("finish-without-start leaves no phantom entries", async () => {
+    db.trackPendingRequest("m-x", "px", undefined, false);
+    const { activeRequests } = await db.getActiveRequests();
+    expect(activeRequests).toEqual([]);
+    const full = await db.getUsageStats("24h");
+    expect(full.pending.byModel["m-x (px)"]).toBeUndefined();
+    expect(full.pending.byAccount).toEqual({});
+  });
+
+  // A finish that arrives without the connectionId the start carried must
+  // still self-heal: the start-armed timer (different timerKey) survives the
+  // finish and deletes the orphaned byAccount slice at the deadline.
+  it("start/finish connectionId mismatch self-heals via the start timer", async () => {
+    vi.useFakeTimers();
+    try {
+      db.trackPendingRequest("m-h", "p8", "conn-c", true);
+      db.trackPendingRequest("m-h", "p8", undefined, false); // finish without the conn
+      const full = await db.getUsageStats("24h");
+      expect(full.pending.byModel["m-h (p8)"]).toBeUndefined();
+      expect(full.pending.byAccount["conn-c"]?.["m-h (p8)"]).toBe(1); // orphaned slice
+      await vi.advanceTimersByTimeAsync(61_000);
+      const after = await db.getUsageStats("24h");
+      expect(after.pending.byAccount["conn-c"]).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      db.trackPendingRequest("m-h", "p8", "conn-c", false);
+    }
+  });
 });
