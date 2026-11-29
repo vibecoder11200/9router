@@ -58,7 +58,11 @@ const RING_CAP = 50;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 
-// In-memory state shared across Next.js modules
+// In-memory state shared across Next.js modules. Everything below lives on
+// `global` so route/handler bundles share ONE copy per process. Production
+// (standalone) runs single-process, so the SSE stream and the chat handlers
+// always see the same counters; dev workers / HMR reloads get independent
+// copies, and any process restart resets all of it (self-healing by design).
 if (!global._pendingRequests) global._pendingRequests = { byModel: {}, byAccount: {} };
 if (!global._lastErrorProvider) global._lastErrorProvider = { provider: "", ts: 0 };
 if (!global._statsEmitter) {
@@ -192,53 +196,104 @@ async function calculateCost(provider, model, tokens) {
   }
 }
 
-export function trackPendingRequest(model, provider, connectionId, started, error = false) {
-  const modelKey = provider ? `${model} (${provider})` : model;
-  const timerKey = `${connectionId}|${modelKey}`;
-
-  if (!pendingRequests.byModel[modelKey]) pendingRequests.byModel[modelKey] = 0;
-  pendingRequests.byModel[modelKey] = Math.max(0, pendingRequests.byModel[modelKey] + (started ? 1 : -1));
-  if (pendingRequests.byModel[modelKey] === 0) delete pendingRequests.byModel[modelKey];
-
-  if (connectionId) {
-    if (!pendingRequests.byAccount[connectionId]) pendingRequests.byAccount[connectionId] = {};
-    if (!pendingRequests.byAccount[connectionId][modelKey]) pendingRequests.byAccount[connectionId][modelKey] = 0;
-    pendingRequests.byAccount[connectionId][modelKey] = Math.max(0, pendingRequests.byAccount[connectionId][modelKey] + (started ? 1 : -1));
-    if (pendingRequests.byAccount[connectionId][modelKey] === 0) {
+// Force-stop deadline for one pending key: deletes the (model, connection)
+// slice entirely and emits a pending event so the SSE/UI sees the clear.
+function armPendingSafetyTimer(timerKey, modelKey, connectionId) {
+  clearTimeout(pendingTimers[timerKey]);
+  pendingTimers[timerKey] = setTimeout(() => {
+    delete pendingTimers[timerKey];
+    delete pendingRequests.byModel[modelKey];
+    if (connectionId && pendingRequests.byAccount[connectionId]?.[modelKey] > 0) {
       delete pendingRequests.byAccount[connectionId][modelKey];
       if (Object.keys(pendingRequests.byAccount[connectionId]).length === 0) {
         delete pendingRequests.byAccount[connectionId];
       }
     }
-  }
+    scheduleStatsEvent("pending");
+  }, PENDING_TIMEOUT_MS);
+}
 
-  if (started) {
-    clearTimeout(pendingTimers[timerKey]);
-    pendingTimers[timerKey] = setTimeout(() => {
-      delete pendingTimers[timerKey];
-      if (pendingRequests.byModel[modelKey] > 0) pendingRequests.byModel[modelKey] = 0;
-      if (connectionId && pendingRequests.byAccount[connectionId]?.[modelKey] > 0) {
-        pendingRequests.byAccount[connectionId][modelKey] = 0;
-      }
-      scheduleStatsEvent("pending");
-    }, PENDING_TIMEOUT_MS);
+// Settle the safety timer after a decrement: siblings still counted → re-arm
+// a fresh force-stop deadline for them; last one out → drop the timer.
+function settleTimerAfterFinish(timerKey, modelKey, connectionId) {
+  if ((pendingRequests.byModel[modelKey] || 0) > 0) {
+    armPendingSafetyTimer(timerKey, modelKey, connectionId);
   } else {
     clearTimeout(pendingTimers[timerKey]);
     delete pendingTimers[timerKey];
   }
+}
 
-  if (!started && error && provider) {
-    lastErrorProvider.provider = provider.toLowerCase();
-    lastErrorProvider.ts = Date.now();
+export function markRequestError(provider) {
+  if (!provider) return;
+  lastErrorProvider.provider = provider.toLowerCase();
+  lastErrorProvider.ts = Date.now();
+}
+
+export function trackPendingRequest(model, provider, connectionId, started, error = false) {
+  const modelKey = provider ? `${model} (${provider})` : model;
+  const timerKey = `${connectionId}|${modelKey}`;
+
+  // One atomic ±1 on both slices, clamped at 0 so a stray decrement can never
+  // drive a count negative.
+  const bump = (delta) => {
+    if (!pendingRequests.byModel[modelKey]) pendingRequests.byModel[modelKey] = 0;
+    pendingRequests.byModel[modelKey] = Math.max(0, pendingRequests.byModel[modelKey] + delta);
+    if (pendingRequests.byModel[modelKey] === 0) delete pendingRequests.byModel[modelKey];
+
+    if (connectionId) {
+      if (!pendingRequests.byAccount[connectionId]) pendingRequests.byAccount[connectionId] = {};
+      if (!pendingRequests.byAccount[connectionId][modelKey]) pendingRequests.byAccount[connectionId][modelKey] = 0;
+      pendingRequests.byAccount[connectionId][modelKey] = Math.max(0, pendingRequests.byAccount[connectionId][modelKey] + delta);
+      if (pendingRequests.byAccount[connectionId][modelKey] === 0) {
+        delete pendingRequests.byAccount[connectionId][modelKey];
+        if (Object.keys(pendingRequests.byAccount[connectionId]).length === 0) {
+          delete pendingRequests.byAccount[connectionId];
+        }
+      }
+    }
+  };
+
+  bump(started ? 1 : -1);
+
+  if (started) {
+    armPendingSafetyTimer(timerKey, modelKey, connectionId);
+    // Emit BEFORE returning the release closure: the start itself must notify
+    // the SSE/UI (the release closure only fires on finish, when the entry is
+    // already gone) or the topology never lights up while a request runs.
+    scheduleStatsEvent("pending");
+    // Per-request release token (the idempotent finish): concurrent same-key
+    // requests previously shared one global counter, so a double finish
+    // (flush + onDisconnect racing) or a finish attributed to the wrong
+    // request could underflow into a sibling's slot, hit zero, clear the
+    // safety timer, and strand the sibling wedged forever. Returning a
+    // release closure bound to THIS request makes finish one-shot.
+    let released = false;
+    return (releaseError = false) => {
+      if (released) return;
+      released = true;
+      bump(-1);
+      settleTimerAfterFinish(timerKey, modelKey, connectionId);
+      if (releaseError && provider) markRequestError(provider);
+      scheduleStatsEvent("pending");
+    };
   }
 
-  // [PENDING] console line removed; lifecycle is visible via "▶" and "📊 done" lines
+  // Legacy unscoped finish (unit tests, finish-without-start paths like the
+  // pre-track translate failure): decrement the shared counter once and
+  // settle the timer exactly like a release would.
+  settleTimerAfterFinish(timerKey, modelKey, connectionId);
+  if (error && provider) markRequestError(provider);
   scheduleStatsEvent("pending");
 }
 
-export async function getActiveRequests() {
+// Single source of truth for the live active-request snapshot. Used by BOTH
+// getActiveRequests (SSE quick push) and getUsageStats (full push + REST):
+// diverging copies made the SSE deliver contradictory pairs on every update —
+// the full stats omitted no-connection/free entries, so the topology's active
+// set flapped and the FE 60s force-stop never settled (perpetual animation).
+function buildActiveRequestsSnapshot(connectionMap) {
   const activeRequests = [];
-  const connectionMap = await getConnectionMapCached();
 
   for (const [connectionId, models] of Object.entries(pendingRequests.byAccount)) {
     for (const [modelKey, count] of Object.entries(models)) {
@@ -271,6 +326,13 @@ export async function getActiveRequests() {
       count: withoutConnection,
     });
   }
+
+  return activeRequests;
+}
+
+export async function getActiveRequests() {
+  const connectionMap = await getConnectionMapCached();
+  const activeRequests = buildActiveRequestsSnapshot(connectionMap);
 
   await ensureRingInitialized();
   const seen = new Set();
@@ -437,9 +499,18 @@ export async function getUsageStats(period = "all") {
   ]);
 
   let allConnections = [];
-  try { allConnections = await getProviderConnections(); } catch {}
+  let connectionsLoaded = false;
+  try { allConnections = await getProviderConnections(); connectionsLoaded = true; } catch {}
   const connectionMap = {};
   for (const c of allConnections) connectionMap[c.id] = c.name || c.email || c.id;
+  // Seed the shared connectionMap cache from this fresh build: the SSE quick
+  // push reads getConnectionMapCached(), so without seeding the two pushes on
+  // one "update" event could disagree on account display names for up to the
+  // cache TTL after a connection was added or renamed.
+  if (connectionsLoaded) {
+    connCache.map = connectionMap;
+    connCache.ts = Date.now();
+  }
 
   const providerNodeNameMap = {};
   try {
@@ -480,25 +551,12 @@ export async function getUsageStats(period = "all") {
     byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
     last10Minutes: [],
     pending: pendingRequests,
-    activeRequests: [],
+    // Same builder as the SSE quick push — the two messages must agree or the
+    // topology's active set flaps on every update event.
+    activeRequests: buildActiveRequestsSnapshot(connectionMap),
     recentRequests,
     errorProvider: (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
   };
-
-  // Active requests
-  for (const [connectionId, models] of Object.entries(pendingRequests.byAccount)) {
-    for (const [modelKey, count] of Object.entries(models)) {
-      if (count > 0) {
-        const accountName = connectionMap[connectionId] || `Account ${connectionId.slice(0, 8)}...`;
-        const match = modelKey.match(/^(.*) \((.*)\)$/);
-        stats.activeRequests.push({
-          model: match ? match[1] : modelKey,
-          provider: match ? match[2] : "unknown",
-          account: accountName, count,
-        });
-      }
-    }
-  }
 
   // last10Minutes — query 10min window
   const now = new Date();

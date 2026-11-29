@@ -15,7 +15,7 @@ vi.mock("@/lib/usageDb.js", () => ({
   saveRequestDetail: vi.fn(async () => {}),
   saveRequestUsage: vi.fn(async () => {}),
   appendRequestLog: vi.fn(async () => {}),
-  trackPendingRequest: vi.fn(),
+  trackPendingRequest: vi.fn(() => vi.fn()), /* start returns idempotent release */
 }));
 
 const enc = new TextEncoder();
