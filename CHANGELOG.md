@@ -1,3 +1,20 @@
+# v0.6.93 (2026-11-30)
+
+Usage-topology pending-state fixes: the /dashboard/usage topology no longer animates with no requests in flight, and free-lane (noAuth) providers no longer light up on unrelated traffic.
+
+## Fixes
+- **Stuck pending entry (Bug A)**: `trackPendingRequest`'s finish path cleared the 60s force-stop timer unconditionally, so with two concurrent same-key requests the first finish disarmed the still-running sibling's safety net — one abandoned request (hung upstream, timed-out xray probe) then wedged the pending count > 0 forever and the topology animated indefinitely. Finishes now re-arm the timer while siblings remain; the timeout callback deletes keys (and emptied `byAccount` parents) instead of zeroing them.
+- **SSE contradictory pairs (Bug B)**: the `/api/usage/stream` quick push (`getActiveRequests`) included the byModel fallback that surfaces no-connection/free-lane entries while the full/REST push (`getUsageStats`) built `activeRequests` from `byAccount` only. Every update event delivered both messages, so the frontend flapped those providers in/out of the active set and its own 60s force-stop never settled. Both paths now share one `buildActiveRequestsSnapshot()` builder; `getUsageStats` also seeds the shared connectionMap cache so account names agree across messages.
+- **Double-finish underflow (release tokens)**: a request could decrement the shared counter twice (transform `flush` racing client `onDisconnect`), absorbing a sibling's slot and recreating the wedge with a different trigger. Starts now return an idempotent per-request release closure; all finish sites in chatCore/stream release through the token threaded via `handleStreamingResponse → createSSEStream`. The finish-without-start translate-failure path became a dedicated `markRequestError()`.
+- **Probe abandonment**: `withProbeTimeout` gained an `onTimeout` hook; both xray model-filter probe sites (spawn + api mode) abort the abandoned `handleChatCore` at the deadline via a threaded `abortSignal`, so a hung probe no longer holds its pending slot and socket for up to a minute.
+- **Regression caught by the new isolated E2E**: the release-token refactor had dropped the pending stats event on the start path (topology never lit when a request began); the start path emits it again.
+- Pre-existing, unrelated failure left flagged: `tests/unit/db-sqlite-vs-lowdb.test.js` proxyPools sort assertion contradicts the repo's `createdAt ASC` ordering (P7).
+
+## Tests
+- `usage-active-requests` grew 3 → 11 cases: connection-scoped timeout cleanup, double-finish absorption, late-finish non-resurrection, finish-without-start no-op, connectionId-mismatch self-heal, REST/SSE parity (the two new Bug A/B cases verified discriminating — fail on pre-fix code).
+- New isolated E2E harness (`repro-261129/e2e-topology-pending.mjs`, throwaway DATA_DIR + mock OpenAI-compatible upstream): 11/11 — lifecycle visibility, sibling-stays-tracked after first finish, 60s force-stop of a hung sibling, no resurrection, REST/SSE parity, empty-at-rest residue.
+- Adjacent suites re-run green: 22 suites / 255 tests (chatCore, streaming, xray probe, usage).
+
 # v0.6.92 (2026-11-25)
 
 Upstream decolua/9router v0.5.119 → v0.5.123 migration (34 commits, effective range `db83e88b..5ae63d22`, 152 files, +7396/−478) ported via surgical 3-way apply; 5 conflicted files hand-merged with every fork mod preserved (proven by a divergence-identity check: 28/39 fork-diverged files show byte-identical fork-vs-upstream deltas before and after). Plus the toolchain adoption the user opted into.
