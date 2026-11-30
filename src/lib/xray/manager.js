@@ -79,7 +79,7 @@ import {
   getLiveTrafficQuietForMs,
   waitForLiveTrafficQuiet,
 } from "./modelFilterTraffic.js";
-import { buildModelProbeBody, withProbeTimeout, isNoAuthFreeChatProvider } from "./modelProbe.js";
+import { buildModelProbeBody, withProbeTimeout, isNoAuthFreeChatProvider, isFreeLaneProbeStarvation } from "./modelProbe.js";
 import { createSerialized } from "@/lib/serialize.js";
 import { emitAlert, EVENT_TYPES, SEVERITY } from "@/lib/alerts";
 
@@ -897,7 +897,9 @@ function summarizeProbeBody(text) {
 // formatProviderError as "[503]: OpenCode free lane ..." (message text — the
 // code string never reaches the probe result), so both wordings match.
 export function isProbeInfraError(errorText) {
-  return /wreq-js unavailable|playwright-core is missing|OPENCODE_FREE_LANE_UNAVAILABLE|free lane unavailable|proxy pool not mappable/i.test(String(errorText || ""));
+  // "free lane saturated" is the busy-lane sibling of "free lane unavailable":
+  // all 3 children are busy, so the probe learned nothing about the node.
+  return /wreq-js unavailable|playwright-core is missing|OPENCODE_FREE_LANE_UNAVAILABLE|free lane unavailable|free lane saturated|proxy pool not mappable/i.test(String(errorText || ""));
 }
 
 export async function testSingleConfigWithModel(configId, { model: modelStr, timeoutMs = 20000, freeChatProbe = false } = {}) {
@@ -1184,7 +1186,18 @@ async function probeModelViaChatCore(modelInfo, socksUri, timeoutMs, { freeChatP
     abortSignal: probeAbort.signal,
   }), timeoutMs, "api", { onTimeout: () => probeAbort.abort() });
   if (!result.success) {
-    return { ok: false, status: result.status || 502, error: result.error || "probe failed" };
+    // Parity with the spawn-mode probe: a lane-side failure (bun lane down,
+    // proxy unmapped, all 3 children busy) is not a verdict about this config.
+    // Without the flag the runner recorded it as a per-node failure and moved
+    // on to the next config, so one saturated lane could blacklist a whole
+    // subscription.
+    const error = result.error || "probe failed";
+    return {
+      ok: false,
+      status: result.status || 502,
+      error,
+      ...(isProbeInfraError(error) ? { infraError: true } : {}),
+    };
   }
   if (!result.response.ok) {
     // An HTTP response arrived through the tunnel — the config itself works;
@@ -1412,6 +1425,17 @@ export async function filterConfigsByModel({ model, limit = 50, all = false, pru
       await recordCache(config, result);
       onProgress?.(result);
     } catch (error) {
+      // A chat probe on a shared free lane can time out because the lane's
+      // 3-child queue is saturated, not because this exit node is dead. Abort
+      // the run: recording the timeout would write 1,243 identical "node
+      // failed" verdicts (one per config) that no probe ever measured.
+      if (isFreeLaneProbeStarvation({ provider: modelInfo?.provider, error, freeChatProbe })) {
+        if (!infraAbort) {
+          infraAbort = `free-lane probe starvation: ${error.message}`.slice(0, 200);
+          console.warn(`[Xray] model filter aborting: ${infraAbort}`);
+        }
+        return;
+      }
       // Error codes thrown before/while spawning OUR test instance (model or
       // config lookup, binary missing, link the shim can't render, SOCKS
       // port never opening, no provider credentials): the probe produced no

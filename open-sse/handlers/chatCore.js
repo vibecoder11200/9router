@@ -365,10 +365,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
 
   const executor = getExecutor(provider);
+  // Background probes (xray model filter) are not user traffic: they must not
+  // take a live "active request" slot, or a long filter run keeps the usage
+  // topology's beam lit with nobody asking for anything. Same policy the chat
+  // handler already applies to its traffic-quiet gate.
+  const internalProbe = clientRawRequest?.headers?.["x-9r-internal"] === "xray-model-filter";
   // start → per-request release token; every finish site below releases once
   // (idempotent), so flush/onDisconnect/onError races cannot underflow the
   // shared counter into a sibling's slot.
-  const releasePending = trackPendingRequest(model, provider, connectionId, true);
+  const releasePending = internalProbe ? () => { } : trackPendingRequest(model, provider, connectionId, true);
   appendRequestLog({ model, provider, connectionId, status: "PENDING" }).catch(() => { });
 
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;

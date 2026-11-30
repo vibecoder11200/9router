@@ -71,7 +71,16 @@ function RecentRequests({ requests = [] }) {
                     <td className="py-1.5">
                       <span className={`block w-1.5 h-1.5 rounded-full ${ok ? "bg-success" : "bg-error"}`} />
                     </td>
-                    <td className="py-1.5 font-mono truncate max-w-[120px]" title={r.model}>{r.model}</td>
+                    {/* Provider line: the same model id can be served by two
+                        providers (e.g. DeepSeek V4.1 Flash via a keyed lane
+                        and via OpenCode Free), so the model alone cannot tell
+                        them apart. */}
+                    <td className="py-1.5 max-w-[140px] align-top">
+                      <div className="font-mono truncate" title={r.model}>{r.model}</div>
+                      <div className="truncate text-[10px] text-text-muted" title={r.provider}>
+                        {AI_PROVIDERS[r.provider]?.name || r.provider || "unknown"}
+                      </div>
+                    </td>
                     <td className="py-1.5 text-right whitespace-nowrap">
                       <span className="text-primary">{fmt(r.promptTokens)}↑</span>
                       {" "}
