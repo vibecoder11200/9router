@@ -539,8 +539,10 @@ to `1.23.2` (`antigravityIdeVersion.js`).
   interactive surfaces are `*Client.js` client components.
 - Client state via Zustand (`src/store/`); server data via TTL-cached stores
   and direct `fetch('/api/...')`.
-- Real-time: SSE streams for live usage (`/api/usage/stream`), the MCP plugin
-  bridge (`/api/mcp/[plugin]/sse`), and the translator console log
+- Real-time: SSE streams for live usage (`/api/usage/stream?period=<today|24h|7d|30d|60d|all>`,
+  which aggregates the window the dashboard is showing and re-reads the live
+  request fields after that aggregation), the MCP plugin bridge
+  (`/api/mcp/[plugin]/sse`), and the translator console log
   (`/api/translator/console-logs/stream`).
 - Runtime i18n (`src/i18n/`) translates the DOM via MutationObserver across
   **35 locales** (dictionaries in `public/i18n/literals/<locale>.json`); theme

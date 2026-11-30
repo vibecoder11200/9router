@@ -2,7 +2,15 @@ import { getUsageStats, statsEmitter, getActiveRequests } from "@/lib/usageDb";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+// Same window set as /api/usage/stats — the stream must aggregate the period
+// the dashboard is showing, not one fixed window.
+const VALID_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
+
+export async function GET(request) {
+  const { searchParams } = new URL(request.url);
+  const requestedPeriod = searchParams.get("period") || "all";
+  const period = VALID_PERIODS.has(requestedPeriod) ? requestedPeriod : "all";
+
   const encoder = new TextEncoder();
   const state = { closed: false, keepalive: null, send: null, sendPending: null, cachedStats: null };
 
@@ -19,9 +27,16 @@ export async function GET() {
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(quickStats)}\n\n`));
           }
           // Then do full recalc and update cache
-          const stats = await getUsageStats();
-          state.cachedStats = stats;
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(stats)}\n\n`));
+          const stats = await getUsageStats(period);
+          // The aggregation above walks the whole window, so the live fields it
+          // snapshotted first can already be stale. Re-read them before the
+          // enqueue: this message lands AFTER the quick push, and last message
+          // wins on the client — a request that finished during the aggregation
+          // would otherwise keep its beam lit on the topology.
+          const { activeRequests, recentRequests, errorProvider } = await getActiveRequests();
+          const fullStats = { ...stats, activeRequests, recentRequests, errorProvider };
+          state.cachedStats = fullStats;
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(fullStats)}\n\n`));
         } catch {
           state.closed = true;
           statsEmitter.off("update", state.send);
