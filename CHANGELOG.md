@@ -1,3 +1,15 @@
+# v0.6.95 (2026-11-30)
+
+Quota accounting for the free-lane model filter: an exhausted OpenCode free-tier bucket no longer writes per-node verdicts, and the no-auth proxy card stops showing "None" while a dead pool binding keeps failing every request closed.
+
+## Fixes
+- **Free-tier quota is not a node verdict (measured 261130)**: a `freeChatProbe` run on `oc/deepseek-v4.1-flash-free` wrote 1,110 "probe timed out / node failed" rows in 15 hours. The cause was upstream quota, not the nodes: eight free models (`hy4-flash-free`, `mimo-v2.6-flash-free`, `deepseek-v4.1-flash-free`, `big-pickle`, `iceman-free`, `beam-free`, `flint-40b-free`, `nemotron-3.5-lightning-free`) all answered `429 FreeUsageLimitError` with one shared countdown from the same exit IP, and a fresh session id per request changed nothing. `isFreeLaneQuotaExhausted` now classifies that 429, the runner aborts the run without recording a result, and the scheduled loop skips until the response's `retry-after` (`getFreeLaneQuotaResetAt()`); manual runs still probe on demand. Both probe paths (spawn and api mode) carry `retryAfterSec` forward from the upstream header.
+- **No-auth proxy card told the truth about nothing**: the card only lists `isActive` pools, so a bound-but-inactive pool (`providerStrategies.opencode.proxyPoolId` pointing at an offline `v2go-xray-managed`) rendered as "None (direct)" while every request failed closed with `503 Strict proxy pool ... exhausted`. The bound id now appears as `<id> (inactive)` with a hint that requests fail closed until it returns.
+
+## Tests
+- `xray-filter-free-lane-guard` grew to 15 cases: quota classifier (free vs keyed lane, chat probe vs tunnel check), `retry-after` parsing, header passthrough on the probe result, and a run-level abort that asserts zero verdicts plus the scheduled-loop skip.
+- Adjacent suites green: 299 xray tests, eslint clean on every touched file. `xray-config-identity-upsert` fails only under a 40-worker full-suite run and passes alone (pre-existing load flakiness, unrelated).
+
 # v0.6.94 (2026-11-30)
 
 Free-lane probe and usage-stream fixes: the xray model filter no longer blacklists a whole subscription when the shared OpenCode free lane is saturated, and the usage dashboard stream no longer aggregates all history on every update or ships a stale active-request snapshot.

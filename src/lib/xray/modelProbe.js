@@ -34,6 +34,31 @@ export function isFreeLaneProbeStarvation({ provider, error, freeChatProbe = fal
 }
 
 /**
+ * True when a free-lane chat probe was refused because the exit IP's daily
+ * free-tier bucket is spent (HTTP 429 `FreeUsageLimitError`). Every free model
+ * draws from that one per-IP bucket, so a verdict recorded here would blame
+ * this config for a fact about the whole IP — one exhausted morning produced
+ * 1,110 "node failed" rows that no probe ever measured. Callers abort the run
+ * and wait out `retry-after` instead.
+ *
+ * Only opt-in chat probes qualify: with freeChatProbe off the probe never
+ * spends quota, so a 429 can only come from somewhere else.
+ */
+export function isFreeLaneQuotaExhausted({ provider, status, error, freeChatProbe = false } = {}) {
+  if (freeChatProbe !== true || !isNoAuthFreeChatProvider(provider)) return false;
+  if (Number(status) === 429) return true;
+  return /FreeUsageLimitError|Free usage limit reached/i
+    .test(String(error?.message || error || ""));
+}
+
+/** `retry-after` header → seconds, or null when absent/unparsable. */
+export function parseRetryAfterSec(headers) {
+  const raw = headers?.get?.("retry-after");
+  const sec = Number(raw);
+  return Number.isFinite(sec) && sec > 0 ? sec : null;
+}
+
+/**
  * Shared request payload for the Model Proxy Filter probes (spawn-mode
  * testSingleConfigWithModel and api-mode probeModelViaChatCore).
  *

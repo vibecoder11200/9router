@@ -94,6 +94,10 @@ vi.mock("../../src/lib/xray/modelFilterTraffic.js", () => ({
 vi.mock("../../src/lib/xray/modelProbe.js", () => ({
   buildModelProbeBody: vi.fn(),
   withProbeTimeout: vi.fn(),
+  isNoAuthFreeChatProvider: vi.fn(() => false),
+  isFreeLaneProbeStarvation: vi.fn(() => false),
+  isFreeLaneQuotaExhausted: vi.fn(() => false),
+  parseRetryAfterSec: vi.fn(() => null),
 }));
 
 const manager = await import("../../src/lib/xray/manager.js");
