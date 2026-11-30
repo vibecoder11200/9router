@@ -1,3 +1,19 @@
+# v0.6.94 (2026-11-30)
+
+Free-lane probe and usage-stream fixes: the xray model filter no longer blacklists a whole subscription when the shared OpenCode free lane is saturated, and the usage dashboard stream no longer aggregates all history on every update or ships a stale active-request snapshot.
+
+## Fixes
+- **Free-lane probe starvation (prod evidence 261130)**: a model-filter run with `freeChatProbe` on `oc/deepseek-v4.1-flash-free` probed 1,245 configs while the lane's 3-child queue was saturated. Every probe timed out at its 20s bound, was recorded as a per-node failure ("Probe timed out after 20000ms"), and kept a live pending slot, so the usage topology animated with nobody making requests and the user's own free-lane traffic got 502 `OpenCode free lane saturated`. `isProbeInfraError` now also matches the busy-lane wording, api-mode probes return `infraError` like spawn-mode ones, and `isFreeLaneProbeStarvation` aborts the run on a free-lane chat-probe timeout instead of recording a verdict no probe measured (tunnel checks with `freeChatProbe` off still treat a timeout as node evidence).
+- **Background probes are not live traffic**: `handleChatCore` no longer takes a pending slot for `x-9r-internal: xray-model-filter` traffic, so filter runs never light the usage topology. Same policy the chat handler already applies to its traffic-quiet gate.
+- **Usage stream period**: `/api/usage/stream` always called `getUsageStats()` with its `all` default, so every update event aggregated the entire history (a 110MB install walks ~200k rows) regardless of the window on screen. The route now takes `?period=<today|24h|7d|30d|60d|all>` and the client reconnects when the period changes.
+- **Stale live fields in the full push**: the stream enqueued the `activeRequests`/`recentRequests` it had snapshotted before the heavy aggregation, and that message lands after the lightweight push (last message wins on the client) — a request finishing mid-aggregation could keep its topology beam lit. The live fields are re-read right before the enqueue.
+- **Provider clarity**: Recent Requests shows the provider under the model, because one model id can be served by two providers (keyed lane vs OpenCode Free).
+
+## Tests
+- `xray-filter-free-lane-guard` grew to 11 cases: busy-lane classifier, api-mode `infraError`, starvation classifier, and a run-level abort that asserts zero verdicts are recorded (3 new cases verified discriminating — they fail on pre-fix `manager.js`).
+- New `usage-stream-period` (3 cases: period passthrough, unknown-period fallback, fresh-live-fields win — all fail on the previous route).
+- Adjacent suites green: 296 xray tests, 34 usage tests; eslint clean on every touched file.
+
 # v0.6.93 (2026-11-30)
 
 Usage-topology pending-state fixes: the /dashboard/usage topology no longer animates with no requests in flight, and free-lane (noAuth) providers no longer light up on unrelated traffic.
