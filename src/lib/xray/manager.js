@@ -79,7 +79,7 @@ import {
   getLiveTrafficQuietForMs,
   waitForLiveTrafficQuiet,
 } from "./modelFilterTraffic.js";
-import { buildModelProbeBody, withProbeTimeout, isNoAuthFreeChatProvider, isFreeLaneProbeStarvation } from "./modelProbe.js";
+import { buildModelProbeBody, withProbeTimeout, isNoAuthFreeChatProvider, isFreeLaneProbeStarvation, isFreeLaneQuotaExhausted, parseRetryAfterSec } from "./modelProbe.js";
 import { createSerialized } from "@/lib/serialize.js";
 import { emitAlert, EVENT_TYPES, SEVERITY } from "@/lib/alerts";
 
@@ -145,6 +145,15 @@ const modelFilterState = {
   // what the user is reading (plan red-team F9).
   lastFinishedRun: null,
 };
+
+// Until when auto-runs skip the model filter because the exit IP's daily
+// free-tier bucket is spent (429 retry-after). In-memory on purpose: a restart
+// re-probes once and re-learns the reset instant from upstream.
+let freeLaneQuotaResetAt = 0;
+
+export function getFreeLaneQuotaResetAt() {
+  return freeLaneQuotaResetAt;
+}
 
 // Mirror of getModelFilterCacheStats(), refreshed at job boundaries and on
 // cache mutations. Kept in-memory so the (sync) status reader can surface it
@@ -1021,12 +1030,14 @@ export async function testSingleConfigWithModel(configId, { model: modelStr, tim
       // HTTP response through the tunnel = config works; failure is upstream
       // (429/403/5xx), not a dead node — see probeModelViaChatCore tunnelOk.
       await updateXrayTestResult(config.id, { ok: false });
+      const retryAfterSec = parseRetryAfterSec(result.response.headers);
       return {
         ok: false,
         tunnelOk: true,
         latencyMs,
         status: result.response.status,
         error: summarizeProbeBody(rawText) || `HTTP ${result.response.status}`,
+        ...(retryAfterSec ? { retryAfterSec } : {}),
       };
     }
 
@@ -1205,7 +1216,14 @@ async function probeModelViaChatCore(modelInfo, socksUri, timeoutMs, { freeChatP
     // Prune policy must keep such configs — they recover when the upstream
     // condition clears (e.g. free-tier quota resets on the shared exit IP).
     const text = await result.response.text().catch(() => "");
-    return { ok: false, tunnelOk: true, status: result.response.status, error: summarizeProbeBody(text) || `HTTP ${result.response.status}` };
+    const retryAfterSec = parseRetryAfterSec(result.response.headers);
+    return {
+      ok: false,
+      tunnelOk: true,
+      status: result.response.status,
+      error: summarizeProbeBody(text) || `HTTP ${result.response.status}`,
+      ...(retryAfterSec ? { retryAfterSec } : {}),
+    };
   }
   return { ok: true, status: result.response.status, error: null, _ttft: Date.now() - startedAt };
 }
@@ -1327,6 +1345,7 @@ export async function filterConfigsByModel({ model, limit = 50, all = false, pru
   // Set to the error text once a probe fails on app-side infrastructure —
   // breaks the worker loops and surfaces in the run summary.
   let infraAbort = null;
+  let quotaAbort = null;
 
   // Mass-prune canary: once a run shows zero passes and a stack of prunable
   // failures (see createPruneCanary), pruning is suspended for its remainder.
@@ -1412,9 +1431,22 @@ export async function filterConfigsByModel({ model, limit = 50, all = false, pru
     // Same for an app-side infra failure: once one probe reports it (e.g.
     // wreq-js cannot load), every remaining probe would burn its full
     // timeout to produce the identical error — abort the run instead.
-    if (infraAbort) return;
+    if (infraAbort || quotaAbort) return;
     try {
       const probe = await probeFn(config, workerIdx);
+      // The exit IP's daily free bucket is spent and every free model shares
+      // it: a verdict here would blame this node for the IP's quota (one
+      // exhausted morning wrote 1,110 bogus "node failed" rows). Abort the
+      // run and hold auto-runs until `retry-after`.
+      if (isFreeLaneQuotaExhausted({ provider: modelInfo?.provider, status: probe?.status, error: probe?.error, freeChatProbe })) {
+        const waitMs = Math.max(60_000, Math.round((Number(probe?.retryAfterSec) || 0) * 1000));
+        freeLaneQuotaResetAt = Date.now() + waitMs;
+        if (!quotaAbort) {
+          quotaAbort = `free-lane quota exhausted (429 on ${model}, resets ${new Date(freeLaneQuotaResetAt).toISOString()})`.slice(0, 240);
+          console.warn(`[Xray] model filter aborting: ${quotaAbort}`);
+        }
+        return;
+      }
       let result = { configId: config.id, name: config.name, host: config.host, country: config.country, ...probe };
       if (result.infraError && !infraAbort) {
         infraAbort = String(result.error || "").slice(0, 200);
@@ -1493,7 +1525,7 @@ export async function filterConfigsByModel({ model, limit = 50, all = false, pru
   }
 
   const workers = Array.from({ length: workerCount }, async (_, workerIdx) => {
-    while (cursor < toTest.length && !modelFilterCancelRequested && !infraAbort) {
+    while (cursor < toTest.length && !modelFilterCancelRequested && !infraAbort && !quotaAbort) {
       const index = cursor;
       cursor += 1;
       await testConfig(toTest[index], probeFn, workerIdx);
@@ -1524,7 +1556,7 @@ export async function filterConfigsByModel({ model, limit = 50, all = false, pru
     pruneSuspended: pruneCanary.suspended === true,
     cached: cachedCount,
     cancelled,
-    abortedReason: infraAbort,
+    abortedReason: quotaAbort || infraAbort,
     results,
   };
 }
@@ -1692,6 +1724,11 @@ export function _getAutoFilterRerunQueuedForTests() {
 export async function runModelFilterFromSettings(source = "auto-sync") {
   const settings = await getSettings();
   if (settings.xrayModelFilterEnabled !== true) return { skipped: true, reason: "disabled" };
+  // The exit IP's daily free bucket is spent: an auto-run now would probe,
+  // hit the same 429, and abort — wait for the reset instant instead.
+  if (freeLaneQuotaResetAt > Date.now()) {
+    return { skipped: true, reason: "free_lane_quota", resetAt: new Date(freeLaneQuotaResetAt).toISOString() };
+  }
   const model = String(settings.xrayModelFilterModel || "").trim();
   if (!model) return { skipped: true, reason: "missing_model" };
   return runModelFilterJob({

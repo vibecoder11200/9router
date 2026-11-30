@@ -100,8 +100,8 @@ vi.mock("../../src/lib/xray/modelFilterTraffic.js", () => ({
   wrapLiveModelResponse: vi.fn(),
 }));
 
-const { _probeModelViaChatCoreForTests, isProbeInfraError, filterConfigsByModel } = await import("../../src/lib/xray/manager.js");
-const { isNoAuthFreeChatProvider, isFreeLaneProbeStarvation } = await import("../../src/lib/xray/modelProbe.js");
+const { _probeModelViaChatCoreForTests, isProbeInfraError, filterConfigsByModel, runModelFilterFromSettings, getFreeLaneQuotaResetAt } = await import("../../src/lib/xray/manager.js");
+const { isNoAuthFreeChatProvider, isFreeLaneProbeStarvation, isFreeLaneQuotaExhausted, parseRetryAfterSec } = await import("../../src/lib/xray/modelProbe.js");
 const { testProxyExitIpWithUri } = await import("../../src/lib/xray/tester.js");
 const { handleChatCore } = await import("open-sse/handlers/chatCore.js");
 const { getProviderCredentials } = await import("@/sse/services/auth.js");
@@ -268,5 +268,84 @@ describe("model-filter free-lane OPT-IN real chat probe (freeChatProbe)", () => 
     const result = await _probeModelViaChatCoreForTests(FREE_MODEL, SOCKS, 20000);
     expect(result).toMatchObject({ ok: true, chatProbeSkipped: true });
     expect(handleChatCore).not.toHaveBeenCalled();
+  });
+});
+
+// An exhausted free-tier bucket is a fact about the exit IP, not about the
+// node being probed: the whole 429 must abort the run and hold the scheduled
+// loop until `retry-after`. Recording per-config verdicts wrote 1,110 bogus
+// "node failed" rows in one day on a single IP.
+describe("model-filter free-lane quota exhaustion (429 FreeUsageLimitError)", () => {
+  it("classifies an exhausted bucket apart from node evidence", () => {
+    expect(isFreeLaneQuotaExhausted({ provider: "opencode", status: 429, freeChatProbe: true })).toBe(true);
+    expect(isFreeLaneQuotaExhausted({
+      provider: "opencode",
+      error: new Error('{"type":"error","error":{"type":"FreeUsageLimitError"}}'),
+      freeChatProbe: true,
+    })).toBe(true);
+    // Tunnel checks never spend quota; keyed lanes own their own bucket.
+    expect(isFreeLaneQuotaExhausted({ provider: "opencode", status: 429, freeChatProbe: false })).toBe(false);
+    expect(isFreeLaneQuotaExhausted({ provider: "opencode-go", status: 429, freeChatProbe: true })).toBe(false);
+    expect(isFreeLaneQuotaExhausted({ provider: "opencode", status: 500, freeChatProbe: true })).toBe(false);
+  });
+
+  it("reads retry-after as seconds and tolerates a missing header", () => {
+    expect(parseRetryAfterSec(new Headers({ "retry-after": "47304" }))).toBe(47304);
+    expect(parseRetryAfterSec(new Headers({}))).toBeNull();
+    expect(parseRetryAfterSec(undefined)).toBeNull();
+  });
+
+  it("carries retry-after through the 429 probe result", async () => {
+    getProviderCredentials.mockResolvedValue({
+      id: "noauth", connectionId: "noauth", accessToken: "public", isActive: true, providerSpecificData: {},
+    });
+    handleChatCore.mockImplementation(async () => ({
+      success: true,
+      response: new Response(JSON.stringify({ error: { message: "FreeUsageLimitError" } }), {
+        status: 429,
+        headers: { "retry-after": "47304" },
+      }),
+    }));
+
+    const result = await _probeModelViaChatCoreForTests(FREE_MODEL, SOCKS, 20000, {
+      freeChatProbe: true,
+      probeTag: "xray-model-filter-api:cfg-429",
+    });
+
+    expect(result).toMatchObject({ ok: false, tunnelOk: true, status: 429, retryAfterSec: 47304 });
+  });
+
+  it("aborts the run on the first 429, records no verdict, and holds auto-runs until the reset", async () => {
+    const { getSettings } = await import("../../src/lib/db/repos/settingsRepo.js");
+    getSettings.mockResolvedValue({ xrayFilterMode: "api" });
+    getModelInfo.mockResolvedValue({ provider: "opencode", model: "beam-free" });
+    getXrayConfigs.mockResolvedValue([
+      { id: "cfg-1", name: "node-1", host: "1.1.1.1", country: "SG", link: "vless://a" },
+      { id: "cfg-2", name: "node-2", host: "2.2.2.2", country: "JP", link: "vless://b" },
+      { id: "cfg-3", name: "node-3", host: "3.3.3.3", country: "US", link: "vless://c" },
+    ]);
+    startFilterXray.mockResolvedValue({ socksPort: 53080, apiPort: 15491, pid: 1 });
+    stopFilterXray.mockResolvedValue({});
+    probeConfigViaApi.mockResolvedValue({
+      ok: false,
+      tunnelOk: true,
+      status: 429,
+      error: '{"type":"error","error":{"type":"FreeUsageLimitError"}}',
+      retryAfterSec: 3600,
+    });
+
+    const result = await filterConfigsByModel({
+      model: "oc/beam-free", all: true, freeChatProbe: true, timeoutMs: 50, pauseOnTraffic: false,
+    });
+
+    expect(result.abortedReason).toMatch(/free-lane quota exhausted/);
+    expect(result.tested).toBe(0);
+    expect(upsertModelFilterResult).not.toHaveBeenCalled();
+    expect(getFreeLaneQuotaResetAt()).toBeGreaterThan(Date.now());
+
+    getSettings.mockResolvedValue({ xrayModelFilterEnabled: true, xrayModelFilterModel: "oc/beam-free" });
+    const auto = await runModelFilterFromSettings("auto-sync");
+    expect(auto).toMatchObject({ skipped: true, reason: "free_lane_quota" });
+    expect(getXrayConfigs).toHaveBeenCalledTimes(1); // the skipped run never probed
   });
 });

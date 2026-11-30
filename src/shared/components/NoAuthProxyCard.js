@@ -75,6 +75,11 @@ export default function NoAuthProxyCard({ providerId }) {
 
   const canRotate = proxyPools.length >= 2;
   const isRotation = rotateStrategy !== "none";
+  // A bound pool that is inactive (or deleted) never appears in the active
+  // list, so the Select fell back to rendering "None" while every request
+  // still failed closed against that pool. Surface it instead of lying.
+  const boundPoolMissing =
+    proxyPoolId !== NONE_PROXY_POOL_VALUE && !proxyPools.some((pool) => pool.id === proxyPoolId);
 
   return (
     <Card>
@@ -97,8 +102,17 @@ export default function NoAuthProxyCard({ providerId }) {
         options={[
           { value: NONE_PROXY_POOL_VALUE, label: "None (direct)" },
           ...proxyPools.map((pool) => ({ value: pool.id, label: pool.name })),
+          ...(boundPoolMissing
+            ? [{ value: proxyPoolId, label: `${proxyPoolId} (inactive)` }]
+            : []),
         ]}
-        hint={isRotation ? "Pool selector is ignored when rotation is active — all active pools are used." : undefined}
+        hint={
+          boundPoolMissing
+            ? "Bound pool is not active — every request fails closed (503) until it is back, or pick None (direct)."
+            : isRotation
+              ? "Pool selector is ignored when rotation is active — all active pools are used."
+              : undefined
+        }
       />
 
       <div className="flex flex-col gap-2 mt-4">
