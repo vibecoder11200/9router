@@ -15,6 +15,25 @@ export function isNoAuthFreeChatProvider(providerId) {
 }
 
 /**
+ * True when a freeChatProbe failure measured the shared free lane's queue
+ * instead of the exit node it names. The lane caps itself at 3 concurrent
+ * children, so a saturated queue surfaces as a probe timeout (or the lane's
+ * own "saturated" refusal) — never as evidence that a particular config is
+ * dead. One such run recorded 1,243 timed-out configs as node failures while
+ * a single lane was the bottleneck, so callers abort the run instead of
+ * writing a verdict the probe never made.
+ *
+ * Only opt-in chat probes qualify: with freeChatProbe off the probe is a
+ * tunnel check, where a timeout IS a fact about the node.
+ */
+export function isFreeLaneProbeStarvation({ provider, error, freeChatProbe = false } = {}) {
+  if (freeChatProbe !== true || !isNoAuthFreeChatProvider(provider)) return false;
+  if (error?.name === "TimeoutError") return true;
+  return /free lane saturated|free lane unavailable|OPENCODE_FREE_LANE_UNAVAILABLE/i
+    .test(String(error?.message || error || ""));
+}
+
+/**
  * Shared request payload for the Model Proxy Filter probes (spawn-mode
  * testSingleConfigWithModel and api-mode probeModelViaChatCore).
  *

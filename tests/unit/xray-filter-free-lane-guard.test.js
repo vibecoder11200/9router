@@ -100,11 +100,15 @@ vi.mock("../../src/lib/xray/modelFilterTraffic.js", () => ({
   wrapLiveModelResponse: vi.fn(),
 }));
 
-const { _probeModelViaChatCoreForTests } = await import("../../src/lib/xray/manager.js");
-const { isNoAuthFreeChatProvider } = await import("../../src/lib/xray/modelProbe.js");
+const { _probeModelViaChatCoreForTests, isProbeInfraError, filterConfigsByModel } = await import("../../src/lib/xray/manager.js");
+const { isNoAuthFreeChatProvider, isFreeLaneProbeStarvation } = await import("../../src/lib/xray/modelProbe.js");
 const { testProxyExitIpWithUri } = await import("../../src/lib/xray/tester.js");
 const { handleChatCore } = await import("open-sse/handlers/chatCore.js");
 const { getProviderCredentials } = await import("@/sse/services/auth.js");
+const { getXrayConfigs } = await import("../../src/lib/db/repos/xrayRepo.js");
+const { getModelInfo } = await import("@/sse/services/model.js");
+const { startFilterXray, stopFilterXray, probeConfigViaApi } = await import("../../src/lib/xray/apiFilter.js");
+const { upsertModelFilterResult } = await import("../../src/lib/db/repos/modelFilterResultsRepo.js");
 
 const FREE_MODEL = { provider: "opencode", model: "beam-free" };
 const SOCKS = "socks5://u:p@127.0.0.1:51999";
@@ -120,6 +124,27 @@ describe("model-filter free-lane guard (noAuth providers)", () => {
     expect(isNoAuthFreeChatProvider("opencode-go")).toBe(false);
     expect(isNoAuthFreeChatProvider("deepseek")).toBe(false);
     expect(isNoAuthFreeChatProvider("unknown-provider")).toBe(false);
+  });
+
+  it("treats the busy-lane wording as infra (a saturated lane is no verdict about the node)", () => {
+    expect(isProbeInfraError("OpenCode free lane saturated (max 3 concurrent children; queue timeout)")).toBe(true);
+    expect(isProbeInfraError("Probe timed out after 20000ms (spawn)")).toBe(false);
+  });
+
+  it("classifies free-lane chat-probe starvation apart from node evidence", () => {
+    const timeout = Object.assign(new Error("Probe timed out after 20000ms (spawn)"), { name: "TimeoutError" });
+    // Opt-in chat probe on the shared lane: the 3-child queue is the suspect.
+    expect(isFreeLaneProbeStarvation({ provider: "opencode", error: timeout, freeChatProbe: true })).toBe(true);
+    // Tunnel checks (freeChatProbe off) DO measure the node.
+    expect(isFreeLaneProbeStarvation({ provider: "opencode", error: timeout, freeChatProbe: false })).toBe(false);
+    // Keyed lanes have their own account; a timeout is node evidence.
+    expect(isFreeLaneProbeStarvation({ provider: "opencode-go", error: timeout, freeChatProbe: true })).toBe(false);
+    expect(isFreeLaneProbeStarvation({
+      provider: "opencode",
+      error: new Error("OpenCode free lane saturated (max 3 concurrent children; queue timeout)"),
+      freeChatProbe: true,
+    })).toBe(true);
+    expect(isFreeLaneProbeStarvation({ provider: "opencode", error: new Error("connect ECONNREFUSED"), freeChatProbe: true })).toBe(false);
   });
 
   it("api-mode probe on a free-lane model checks the exit IP and never calls handleChatCore", async () => {
@@ -198,6 +223,44 @@ describe("model-filter free-lane OPT-IN real chat probe (freeChatProbe)", () => 
 
     expect(result).toMatchObject({ ok: false, tunnelOk: true, status: 429 });
     expect(String(result.error)).toMatch(/FreeUsageLimitError/);
+  });
+
+  it("freeChatProbe=true marks a saturated lane as infraError, not a node failure", async () => {
+    handleChatCore.mockImplementation(async () => ({
+      success: false,
+      status: 502,
+      error: "OpenCode free lane saturated (max 3 concurrent children; queue timeout)",
+    }));
+    const result = await _probeModelViaChatCoreForTests(FREE_MODEL, SOCKS, 20000, {
+      freeChatProbe: true,
+      probeTag: "xray-model-filter-api:cfg-7",
+    });
+
+    expect(result).toMatchObject({ ok: false, status: 502, infraError: true });
+  });
+
+  it("a timed-out free-lane chat probe aborts the run instead of blacklisting every config", async () => {
+    const { getSettings } = await import("../../src/lib/db/repos/settingsRepo.js");
+    getSettings.mockResolvedValue({ xrayFilterMode: "api" });
+    getModelInfo.mockResolvedValue({ provider: "opencode", model: "beam-free" });
+    getXrayConfigs.mockResolvedValue([
+      { id: "cfg-1", name: "node-1", host: "1.1.1.1", country: "SG", link: "vless://a" },
+      { id: "cfg-2", name: "node-2", host: "2.2.2.2", country: "JP", link: "vless://b" },
+      { id: "cfg-3", name: "node-3", host: "3.3.3.3", country: "US", link: "vless://c" },
+    ]);
+    startFilterXray.mockResolvedValue({ socksPort: 53080, apiPort: 15491, pid: 1 });
+    stopFilterXray.mockResolvedValue({});
+    const timeout = Object.assign(new Error("Probe timed out after 50ms (api)"), { name: "TimeoutError" });
+    probeConfigViaApi.mockRejectedValue(timeout);
+
+    const result = await filterConfigsByModel({
+      model: "oc/beam-free", all: true, freeChatProbe: true, timeoutMs: 50, pauseOnTraffic: false,
+    });
+
+    expect(result.abortedReason).toMatch(/free-lane probe starvation/);
+    expect(result.tested).toBe(0);
+    // No verdict was recorded: the run never claimed those nodes failed.
+    expect(upsertModelFilterResult).not.toHaveBeenCalled();
   });
 
   it("freeChatProbe omitted/false keeps the connectivity-only guard (default unchanged)", async () => {
