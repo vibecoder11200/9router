@@ -2,6 +2,7 @@
  * Shared combo (model combo) handling with fallback support
  */
 
+import crypto from "node:crypto";
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { classifyClaudeError } from "../utils/claudeCloaking.js";
 import { unavailableResponse } from "../utils/error.js";
@@ -222,17 +223,33 @@ function rotateModelsFromIndex(models, currentIndex) {
   return rotatedModels;
 }
 
+// Deterministic starting index for a session: same session → same first model,
+// different sessions spread across the combo. Kept out of the global rotation
+// counter so a session's start never moves because another session ran.
+function sessionRotationIndex(comboName, sessionId, length) {
+  const digest = crypto.createHash("sha256").update(`${comboName || "__default__"}:${sessionId}`).digest();
+  return digest.readUInt32BE(0) % length;
+}
+
 /**
  * Get rotated model list based on strategy
  * @param {string[]} models - Array of model strings
  * @param {string} comboName - Name of the combo
  * @param {string} strategy - "fallback" or "round-robin"
  * @param {number|string} [stickyLimit=1] - Requests per combo model before switching
+ * @param {string|null} [sessionId=null] - Conversation id for session-sticky rotation
+ * @param {boolean} [sessionSticky=false] - Pin the starting model to the session
  * @returns {string[]} Rotated models array
  */
-export function getRotatedModels(models, comboName, strategy, stickyLimit = 1) {
+export function getRotatedModels(models, comboName, strategy, stickyLimit = 1, sessionId = null, sessionSticky = false) {
   if (!models || models.length <= 1 || strategy !== "round-robin") {
     return models;
+  }
+
+  // A conversation that keeps its first model also keeps its provider prefix
+  // cache warm; only the global (no-session) path advances the counter.
+  if (sessionSticky && sessionId) {
+    return rotateModelsFromIndex(models, sessionRotationIndex(comboName, sessionId, models.length));
   }
 
   const rotationKey = comboName || "__default__";
@@ -348,7 +365,7 @@ export function isZeroContentResponse(data) {
  * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
  * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
  * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive ≥80%), "strict" (lock 1st model), "per-turn", or "custom"
- * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
+ * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache (also pins the starting model of a round-robin combo)
  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
  * @returns {Promise<Response>}
@@ -450,7 +467,7 @@ export async function handleComboChat({
     }
   } else {
     // Apply rotation strategy if enabled
-    rotatedModels = getRotatedModels(models, comboName, comboStrategy, comboStickyLimit);
+    rotatedModels = getRotatedModels(models, comboName, comboStrategy, comboStickyLimit, sessionId, sessionSticky);
   }
 
   // Auto-switch: float models that satisfy the request's required capabilities to the front.

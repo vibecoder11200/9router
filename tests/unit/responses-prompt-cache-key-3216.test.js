@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 const { openaiToOpenAIResponsesRequest, openaiResponsesToOpenAIRequest } =
   await import("../../open-sse/translator/request/openai-responses.js");
+const { convertResponsesApiFormat } = await import("../../open-sse/translator/formats/responsesApi.js");
 
 const CHAT_BODY = (extra = {}) => ({
   model: "example-model",
@@ -27,7 +28,7 @@ describe("#3216 prompt_cache_key across the chat/responses translation", () => {
     expect(out.prompt_cache_key).toBeUndefined();
   });
 
-  it("still drops the key on the responses → chat direction", () => {
+  it("preserves the key on the responses → chat direction", () => {
     const out = openaiResponsesToOpenAIRequest(
       "example-model",
       {
@@ -39,6 +40,16 @@ describe("#3216 prompt_cache_key across the chat/responses translation", () => {
       {},
     );
 
-    expect(out.prompt_cache_key).toBeUndefined();
+    expect(out.prompt_cache_key).toBe("stable-cache-key");
+  });
+
+  it("preserves the key in the Responses API format converter", () => {
+    const out = convertResponsesApiFormat({
+      model: "example-model",
+      input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
+      prompt_cache_key: "stable-cache-key",
+    });
+
+    expect(out.prompt_cache_key).toBe("stable-cache-key");
   });
 });

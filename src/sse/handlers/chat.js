@@ -26,7 +26,7 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
-import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+import { resolveRoutingSessionId } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { markProxyEntryCooldown } from "@/models";
 import {
@@ -92,8 +92,9 @@ export async function handleChat(request, clientRawRequest = null) {
   const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
   if (contextMarker) body.model = modelStr;
 
-  const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
-  const sessionId = session?.sessionId || null;
+  // Routing-only session: null when the client sends nothing session-like, so
+  // combo stickiness is never keyed on a random per-request id.
+  const sessionId = resolveRoutingSessionId({ headers: clientRawRequest?.headers, body });
 
   // Request summary is emitted as the unified "▶" line in chatCore (has fmt/thinking/account)
 
@@ -298,8 +299,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
       const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
       const comboCfg = comboStrategies[modelStr] || {};
-      const nestedSession = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
-      const nestedSessionId = nestedSession?.sessionId || null;
+      const nestedSessionId = resolveRoutingSessionId({ headers: clientRawRequest?.headers, body });
       log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
       return handleComboChat({
         body,
@@ -337,6 +337,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   // Extract userAgent from request
   const userAgent = request?.headers?.get("user-agent") || "";
 
+  // Conversation-stable id for routing only. null when the client sends no
+  // session signal at all, so stateless callers keep the legacy rotation.
+  const routingSessionId = resolveRoutingSessionId({ headers: clientRawRequest?.headers, body });
+
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
   // Proxy-group entries already tried this request (cleared per request, not
@@ -372,7 +376,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastHeaders = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, sessionId: routingSessionId });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {

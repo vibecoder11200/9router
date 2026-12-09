@@ -42,6 +42,21 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
   return selectProviderCredentials(provider, excludeConnectionIds, model, options);
 }
 
+/**
+ * Pick an account deterministically from a session id.
+ *
+ * The connection list is sorted by id first so the mapping only depends on the
+ * account set, not on database or priority order. A conversation therefore
+ * keeps landing on the same account, which is what keeps an upstream KV prefix
+ * cache warm; when an account is unavailable it is already filtered out of
+ * `availableConnections`, so the hash naturally fails over.
+ */
+function pickSessionStickyConnection(connections, sessionId) {
+  const sorted = [...connections].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const digest = crypto.createHash("sha256").update(String(sessionId)).digest();
+  return sorted[digest.readUInt32BE(0) % sorted.length];
+}
+
 async function selectProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
@@ -49,6 +64,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
+  const sessionId = options?.sessionId || null;
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
   let resolveMutex;
@@ -207,7 +223,14 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     }
     if (connection) {
       // skip strategy
-    } else if (strategy === "round-robin") {
+    } else if (strategy === "session-sticky" && sessionId) {
+      // Hash the session over the sorted account set: the same conversation
+      // keeps the same account (warm prefix cache) and different conversations
+      // spread across accounts. No lastUsedAt write — stickiness is the hash,
+      // not a counter, so this stays read-only on the hot path.
+      connection = pickSessionStickyConnection(availableConnections, sessionId);
+      log.debug("AUTH", `${provider} | session-sticky ${String(sessionId).slice(0, 24)} → ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
+    } else if (strategy === "round-robin" || strategy === "session-sticky") {
       const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
 
       // Sort by lastUsed (most recent first) to find current candidate

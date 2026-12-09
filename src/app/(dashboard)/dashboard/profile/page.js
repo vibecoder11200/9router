@@ -1644,6 +1644,21 @@ export default function ProfilePage() {
               />
             </div>
 
+            {/* Session Sticky */}
+            <div className="flex items-start sm:items-center justify-between gap-4 pt-2 border-t border-border/50">
+              <div className="flex-1 min-w-0">
+                <p className="font-medium text-sm sm:text-base">Session Sticky</p>
+                <p className="text-xs sm:text-sm text-text-muted">
+                  Keep each conversation on one account to preserve the upstream prompt cache
+                </p>
+              </div>
+              <Toggle
+                checked={settings.fallbackStrategy === "session-sticky"}
+                onChange={() => updateFallbackStrategy(settings.fallbackStrategy === "session-sticky" ? "fill-first" : "session-sticky")}
+                disabled={loading}
+              />
+            </div>
+
             {/* Sticky Round Robin Limit */}
             {settings.fallbackStrategy === "round-robin" && (
               <div className="flex items-start sm:items-center justify-between gap-4 pt-2 border-t border-border/50">
@@ -1704,9 +1719,11 @@ export default function ProfilePage() {
             <p className="text-xs text-text-muted italic pt-2 border-t border-border/50">
               {settings.fallbackStrategy === "round-robin"
                 ? `Currently distributing requests across all available accounts with ${settings.stickyRoundRobinLimit || 3} calls per account.`
-                : "Currently using accounts in priority order (Fill First)."}
+                : settings.fallbackStrategy === "session-sticky"
+                  ? "Currently pinning each conversation to one account so its prompt cache stays warm."
+                  : "Currently using accounts in priority order (Fill First)."}
               {settings.comboStrategy === "round-robin"
-                ? ` Combos rotate after ${settings.comboStickyRoundRobinLimit || 1} call${(settings.comboStickyRoundRobinLimit || 1) === 1 ? "" : "s"} per model.`
+                ? ` Combos keep each conversation on its starting model; calls without a session rotate after ${settings.comboStickyRoundRobinLimit || 1} call${(settings.comboStickyRoundRobinLimit || 1) === 1 ? "" : "s"} per model.`
                 : " Combos always start with their first model."}
             </p>
           </div>

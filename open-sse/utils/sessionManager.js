@@ -220,6 +220,28 @@ export function resolveSessionIdentity({ headers, body, connectionId, workspaceI
     return { sessionId: deriveSessionId(connectionId), ephemeral: false };
 }
 
+/**
+ * Resolve a conversation-stable session id for ROUTING only.
+ *
+ * Unlike resolveSessionIdentity this never generates a random id: a stateless
+ * caller gets null so account/combo selection can keep its legacy rotation.
+ * The value is deterministic across restarts because the assistant-text
+ * fallback hashes the text itself instead of allocating an in-memory id.
+ *
+ * @param {object} opts
+ * @param {object} [opts.headers] - Raw client request headers (lowercase keys)
+ * @param {object} [opts.body] - Parsed request body
+ * @param {string} [opts.scope] - Provider scope to isolate ids across providers
+ * @returns {string|null} Stable session id, or null when the caller has none
+ */
+export function resolveRoutingSessionId({ headers, body, scope = "" } = {}) {
+    const client = extractClientSessionId(headers, body, scope);
+    if (client) return client;
+    const text = accumulateAssistantText(body);
+    if (text.length < ASSISTANT_MIN_LEN) return null;
+    return `assistant:${sha16(`${scope}:${text.slice(0, ASSISTANT_CAP_LEN)}`)}`;
+}
+
 export function resolveSessionId(opts = {}) {
     return resolveSessionIdentity(opts).sessionId;
 }
