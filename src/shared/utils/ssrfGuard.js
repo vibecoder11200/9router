@@ -219,6 +219,18 @@ function stripCredentialHeaders(init) {
   return { ...init, headers: filtered };
 }
 
+// True when the URL's origin is one the caller vouches for (an admin/deployment
+// configured endpoint, e.g. a self-hosted SearXNG on loopback or a private
+// Docker network). Such origins skip the public-only rule; nothing else does.
+function isTrustedOrigin(rawUrl, trustedOrigins) {
+  if (!trustedOrigins.length) return false;
+  try {
+    return trustedOrigins.includes(new URL(rawUrl).origin);
+  } catch {
+    return false;
+  }
+}
+
 // Layer 4 — connect-time IP re-validation (DNS-rebinding). Layers 1-3 all
 // validate before fetch() runs, but the guard's DNS answer and the socket's
 // dial are separate lookups: a rebinding server can answer the guard with a
@@ -269,8 +281,18 @@ function getRevalidatingAgent() {
 // not break validating self-hosted nodes (http://localhost:11434, LAN vLLM)
 // from the dashboard on the same host. The redirect chain stays bounded and
 // credential headers are still stripped on origin changes.
-export async function fetchPublic(url, init = {}, { maxRedirects = 20, allowPrivate = false } = {}) {
-  if (!allowPrivate) await assertPublicUrlResolved(url);
+//
+// trustedOrigins exempts deployment-configured endpoints (which may be internal)
+// from the public-only rule; every other hop — including a redirect out of a
+// trusted origin — still goes through the full guard.
+export async function fetchPublic(url, init = {}, { maxRedirects = 20, allowPrivate = false, trustedOrigins = [] } = {}) {
+  // An exempt target must also bypass the connect-time agent below, otherwise
+  // the layer-4 lookup rejects the internal address the exemption just allowed.
+  const isExempt = (target) => allowPrivate || isTrustedOrigin(target, trustedOrigins);
+  const assertAllowed = async (target) => {
+    if (!isExempt(target)) await assertPublicUrlResolved(target);
+  };
+  await assertAllowed(url);
   let currentUrl = url;
   let currentOrigin = new URL(url).origin;
   let hopInit = init;
@@ -280,16 +302,17 @@ export async function fetchPublic(url, init = {}, { maxRedirects = 20, allowPriv
       redirect: "manual",
       // Direct connections dial through the re-validating agent (layer 4); a
       // caller-provided dispatcher (outbound proxy) is respected as-is, since
-      // its DNS resolves at the proxy. allowPrivate paths keep the default
-      // global dispatcher so loopback/LAN targets stay reachable.
-      dispatcher: hopInit.dispatcher ?? (allowPrivate ? undefined : getRevalidatingAgent()),
+      // its DNS resolves at the proxy. Exempt targets (allowPrivate or a
+      // trusted origin) keep the default global dispatcher so loopback/LAN
+      // endpoints stay reachable.
+      dispatcher: hopInit.dispatcher ?? (isExempt(currentUrl) ? undefined : getRevalidatingAgent()),
     });
     const isRedirect = res.status >= 300 && res.status < 400;
     const location = isRedirect ? res.headers.get("location") : null;
     if (!location) return res;
     if (hop >= maxRedirects) throw new Error("Blocked URL: too many redirects");
     const nextUrl = new URL(location, currentUrl).toString();
-    if (!allowPrivate) await assertPublicUrlResolved(nextUrl);
+    await assertAllowed(nextUrl);
     const nextOrigin = new URL(nextUrl).origin;
     if (nextOrigin !== currentOrigin) hopInit = stripCredentialHeaders(hopInit);
     currentUrl = nextUrl;

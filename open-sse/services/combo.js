@@ -3,6 +3,7 @@
  */
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
+import { classifyClaudeError } from "../utils/claudeCloaking.js";
 import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
@@ -581,7 +582,16 @@ export async function handleComboChat({
       // aliases to ids so scoped ERROR_RULES match either spelling; RT46-A6).
       const memberProvider = modelStr.includes("/") ? modelStr.split("/")[0] : undefined;
       const provider = memberProvider !== undefined ? (resolveProviderId(memberProvider) ?? memberProvider) : undefined;
-      const { shouldFallback, cooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
+      const claudeError = provider === "claude"
+        ? classifyClaudeError(result.status, errorText, result.headers)
+        : null;
+      const { shouldFallback, cooldownMs, requestScoped } = claudeError
+        ? {
+            shouldFallback: !claudeError.requestScoped,
+            cooldownMs: claudeError.cooldownMs || 0,
+            requestScoped: claudeError.requestScoped === true,
+          }
+        : checkFallbackError(result.status, errorText, 0, provider);
 
       if (!shouldFallback && !requestScoped) {
         log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });

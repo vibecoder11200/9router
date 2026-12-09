@@ -155,7 +155,7 @@ provider and streams the response back in the client's format.
 | `handlers/` | Modality orchestrators: `chatCore.js` (+ `chatCore/` streaming/non-streaming/SSE→JSON/forced-SSE-to-JSON), `responsesHandler.js` (Responses Lite), `embeddingsCore.js`, `imageGenerationCore.js`, `ttsCore.js`, `sttCore.js`, `search/` |
 | `translator/` | Bidirectional format conversion across 14 source formats; `formats/`, `request/`, `response/`, `schema/`, modular `concerns/` (toolCall, thinking/reasoning, message, chunk, usage, image, modality, finishReason, …). Direct routes preferred; OpenAI is the pivot fallback. |
 | `services/` | `model.js`, `provider.js`, `accountFallback.js`, **`combo.js`** (fallback/round-robin/fusion + capability tiering), **`capacityAdapter.js`** (vision/pdf/audio/video fallback pool), `oauthCredentialManager.js`, `tokenRefresh.js` (centralized per-provider refresh handlers), `usage/` (per-provider usage parsers incl. Antigravity Gemini-3.x quota tracker and `newapi.js` per-account balance for TokenRouter/TOTU), Gemini-Web session/cookie/RPC/keepalive/fingerprint cluster (8 files), `projectId.js` (Vertex) |
-| `rtk/` | Token-saver pipeline (fail-open, ordered): `index.js` + `filters/` (11 files) compress `tool_result`; `headroom.js` (external `/v1/compress` proxy, reports effective savings), `caveman.js` (−65% output tokens), `ponytail.js` (lazy senior dev, Lite/Full/Ultra). PXPIPE image compression is a sibling step wired from `src/lib/pxpipe/`. |
+| `rtk/` | Token-saver pipeline (fail-open, ordered): `index.js` + `filters/` (14 files) compress `tool_result`; `headroom.js` (external `/v1/compress` proxy, reports effective savings), `caveman.js` (−65% output tokens), `ponytail.js` (lazy senior dev, Lite/Full/Ultra). PXPIPE image compression is a sibling step wired from `src/lib/pxpipe/`. |
 | `transformer/` | `responsesTransformer.js` (Chat Completions SSE → Codex Responses API SSE), `streamToJsonConverter.js` |
 | `utils/` | `stream.js`, `streamHandler.js`, `sse.js`, `proxyFetch.js`, `bypassHandler.js`, `clientDetector.js`, `claudeCloaking.js`, `cursorChecksum.js`/`cursorProtobuf.js`, `usageTracking.js`, `error.js`, `requestLogger.js` |
 | `providers/`, `shared/` | Provider registry (`registry/` — **one file per provider**, the single source of truth, each self-contained with `display`/`category`/`models`/`authModes`), `pricing.js` ($/1M tokens), `capabilities.js`, `schema.js`, `models/`. `shared/` has `qoder/` (COSY signing), `zedAuth.js` (RSA keypair). |
@@ -205,11 +205,11 @@ provider metadata. `pricing.js` holds per-model $/1M-token rates
 
 ### RTK (Response Token Kernel)
 
-Token-reduction layer that compresses verbose `tool_result` content before it reaches the LLM — 16 files total:
+Token-reduction layer that compresses verbose `tool_result` content before it reaches the LLM — 27 files total:
 
 - `open-sse/rtk/index.js` — entry point, orchestrates compression pipeline
 - `open-sse/rtk/autodetect.js` — auto-detects tool output type from first 1KB
-- `open-sse/rtk/filters/` — **11 filter files**: `gitDiff.js`, `gitStatus.js`, `grep.js`, `find.js`, `ls.js`, `tree.js`, `dedupLog.js`, `smartTruncate.js`, `readNumbered.js`, `searchList.js`, `buildOutput.js`
+- `open-sse/rtk/filters/` — **14 filter files**: `gitDiff.js`, `gitLog.js`, `gitStatus.js`, `grep.js`, `find.js`, `ls.js`, `tree.js`, `dedupLog.js`, `smartTruncate.js`, `readNumbered.js`, `searchList.js`, `buildOutput.js`, `pytest.js`, `goTest.js`
 - `open-sse/rtk/headroom.js` — external Headroom proxy compressor integration
 - `open-sse/rtk/caveman.js` + `cavemanPrompts.js` — "caveman speak" system-prompt injector (3 levels, −65% output tokens)
 - `open-sse/rtk/ponytail.js` + `ponytailPrompt.js` + `systemInject.js` — "lazy senior dev" system-prompt injector (Lite/Full/Ultra)
