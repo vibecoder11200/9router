@@ -1,3 +1,37 @@
+# v0.6.96 (2026-12-09)
+
+Upstream decolua/9router v0.5.128 (41 commits, 131 files) migrated into the fork, plus one commit the previous migration's range missed. Claude OAuth now presents one coherent client identity, Antigravity requests are fingerprinted like the native IDE and answer a repeated 429 locally, Azure gained per-connection deployment pools, and OAuth connections can be refreshed in place.
+
+## Features
+- **Azure deployment pools**: a connection can advertise several deployments (`deploymentMode: "pool"`) and selection routes a request to the connection that owns the requested model, falling back to the legacy single-deployment behaviour when no pool claims it. The add/edit connection dialogs carry the pool fields and `/v1/models` lists every active pool's deployments.
+- **Reconnect an OAuth connection in place**: the provider page, OAuth modal and edit modal can re-run a login against an existing connection id, so the fresh tokens land on the same row and its name, priority, active flag, proxy and other settings survive. The OAuth route refuses an id owned by another provider.
+- **Dashboard language is persisted in the browser** instead of being read from a cookie at render time (`src/i18n/preference.js`), and the profile page, switcher and header all read the same preference.
+- **RTK: pytest and go test filters** keep failing assertions verbatim while compressing the passing bulk, and the pipeline gained upstream-safe normalization plus a Read-result exemption.
+- **Claude pricing follows the published rates** synced from models.dev, including the 100K long-context tier and 1-hour cache writes billed at 2x input; the local pricing rows win over the static tables.
+- **Model catalogs**: GLM-5.4 (1M window, thinking cannot be disabled), Nvidia `minimax-m3.1-flash` with the OpenAI thinking format, Command Code GLM-5.4 seeded so it reaches `/api/models` and the combo selector, OpenCode Go "Jev System One", and custom catalog gateways now publish their limits.
+
+## Fixes
+- **Claude OAuth identity**: device id and account uuid are pinned per connection (not per access token), the gateway User-Agent and billing line are always rebuilt, non-Claude-Code clients get the Claude Code identity line, and parameter combinations Anthropic rejects are dropped (forced `tool_choice` with thinking on, `top_k`, invalid `top_p`). A request-scoped failure (model-level 429, entitlement refusal, transport error) no longer cools the credential or rotates the account, while the fork's proxy-pool rotation still runs first.
+- **Antigravity**: identity rewrites for Claude Code, Codex and ZCode fingerprints plus a dropped empty system part; persisted Gemini tool signatures restored on replay; inline text attachments preserved; `requestId`/labels mirror the native IDE; sampling params stripped for Gemini 4; Claude tool-result turns normalized so a `tool_result` follows its `tool_use`. A repeated bare 429 `RESOURCE_EXHAUSTED` is now answered locally from a per-request budget instead of re-sending the same rejected envelope, and stream readiness is proven by the first SSE event.
+- **Codex**: fail over on a startup overload before the stream is committed, and recover model locks whose usage limit was reset outside 9router — a consumed reset credit also clears the local locks it frees.
+- **RTK**: lossy filters no longer drop content the model needs, and padded numbered lines are not mistaken for `git status --porcelain` output.
+- **Search**: a deployment-configured endpoint may be internal. The SSRF guard takes `trustedOrigins` alongside the fork's `allowPrivate`, and both exemptions also bypass the connect-time re-validating agent — otherwise the layer-4 lookup would reject the address the exemption just allowed.
+- **Providers**: CodeBuddy emits exactly one valid SSE completion, ChatGPT-web sends auth headers when downloading a generated image, Firecrawl scrapes through v2, MiniMax sets its response header timeout for both regions, Ollama Cloud reports unreported limits and its NDJSON streaming is exempt from the non-SSE guard, Kiro treats `auto` as vision-capable and survives a token-refresh network error, Zed rejects random bytes from the PKCS#1 v1.5 fallback, Gemini keeps tool schema property names, Nvidia coerces string-typed schema constraints, and Nvidia drops MiniMax's native thinking object.
+- **Translator**: a no-input Claude tool call is closed with `{}` in the OpenAI stream; CC native tool names stay unsuffixed when cloaking.
+- **TLS**: the default curve list offers classical fallbacks (`X25519:P-256:P-384`) because Node 22/OpenSSL 3.6 sends the PQ-hybrid group that some DPI resets.
+
+## Fork merge notes
+- Six conflicts, all composed rather than picked: `combo.js` (fork member-prefix provider resolution + upstream Claude classification), `profile/page.js` (fork printable-ASCII passphrase gate + upstream locale preference), `ProviderLimits/index.js` (upstream quota availability logic + fork `translate`), `codex-reset-credits/route.js` (union of imports), `ssrfGuard.js` (both exemptions, as above) and `sse/handlers/chat.js` (fork rotation block kept, upstream request-scoped Claude return placed after it).
+- `46acf3c6` was not part of the previous v0.5.123 migration, so the patch base is `5ae63d22` and its Antigravity rewrites are included.
+- `README.md` is deliberately untouched: the fork does not follow upstream's README.
+
+## Tests
+- Full suite: 6424 tests, 6255 passed, 48 failed, 14 expected-fail, 106 skipped. Every remaining failure is in the pre-v0.6.96 baseline; five suites the migration touched (`golden-url-header`, `background-token-refresh`, `model-catalog-scope`, `model-test-routing`, `provider-test-models-routing`) now pass.
+- New/upstream-touched suites: 519 of 521 pass (`claude-header-forwarding`'s two gotScraping cases are pre-existing).
+- Fork adaptations kept the suites honest: the Azure and Codex-recovery suites mock the fork's `isStrictProxyFailure`, the inline-data suite returns the fork's idempotent pending release, and two new suites tolerate Windows keeping the sqlite handle open during teardown.
+- Baselines: `providers-baseline` regenerated (only upstream's intentional Claude fingerprint bump), `alias` and `oauth-urls` byte-equal, `golden-url-header` regenerated (184/184).
+- `npm run build` (webpack, Next 16.4.6): pass.
+
 # v0.6.95 (2026-11-30)
 
 Quota accounting for the free-lane model filter: an exhausted OpenCode free-tier bucket no longer writes per-node verdicts, and the no-auth proxy card stops showing "None" while a dead pool binding keeps failing every request closed.
