@@ -441,6 +441,12 @@ export default function ProviderDetailPage() {
     saveProviderStrategy("round-robin", value);
   };
 
+  const handleSessionStickyToggle = (enabled) => {
+    const strategy = enabled ? "session-sticky" : null;
+    setProviderStrategy(strategy);
+    saveProviderStrategy(strategy, providerStickyLimit);
+  };
+
   const saveThinkingConfig = async (mode) => {
     try {
       const settingsRes = await fetch("/api/settings", { cache: "no-store" });
@@ -1669,6 +1675,14 @@ export default function ProviderDetailPage() {
                     />
                   </div>
                 )}
+              </div>
+              {/* Session Sticky toggle */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-text-muted font-medium">Session Sticky</span>
+                <Toggle
+                  checked={providerStrategy === "session-sticky"}
+                  onChange={handleSessionStickyToggle}
+                />
               </div>
             </div>
           </div>

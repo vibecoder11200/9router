@@ -30,9 +30,17 @@ function processSSEMessage(msg, state) {
   } else if (eventType === "response.completed" || eventType === "response.done") {
     state.status = "completed";
     if (parsed.response?.usage) {
-      state.usage.input_tokens = parsed.response.usage.input_tokens || 0;
-      state.usage.output_tokens = parsed.response.usage.output_tokens || 0;
-      state.usage.total_tokens = parsed.response.usage.total_tokens || 0;
+      const usage = parsed.response.usage;
+      // Responses providers report cache reads in input_tokens_details (Codex) or
+      // in the top-level cache fields. Preserve the whole usage object: copying
+      // only the three totals here dropped every cache counter before the
+      // forced-SSE JSON handler could report it.
+      state.usage = {
+        ...usage,
+        input_tokens: usage.input_tokens || 0,
+        output_tokens: usage.output_tokens || 0,
+        total_tokens: usage.total_tokens || 0
+      };
     }
   } else if (eventType === "response.failed") {
     state.status = "failed";

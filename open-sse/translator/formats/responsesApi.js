@@ -235,7 +235,9 @@ export function convertResponsesApiFormat(body) {
   delete result.input;
   delete result.instructions;
   delete result.include;
-  delete result.prompt_cache_key;
+  // Keep prompt_cache_key: it is the stable cache-routing hint for OpenAI-
+  // compatible upstreams. Provider-specific strippers still remove it where
+  // the endpoint rejects the field (e.g. NVIDIA).
   delete result.store;
   delete result.reasoning;
 

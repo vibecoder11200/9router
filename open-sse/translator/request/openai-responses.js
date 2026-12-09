@@ -241,7 +241,9 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   delete result.input;
   delete result.instructions;
   delete result.include;
-  delete result.prompt_cache_key;
+  // Keep prompt_cache_key: it is the stable cache-routing hint for OpenAI-
+  // compatible upstreams. Provider-specific strippers still remove it where
+  // the endpoint rejects the field (e.g. NVIDIA).
   delete result.store;
   if (typeof result.reasoning?.effort === "string") {
     result.reasoning_effort = result.reasoning.effort;

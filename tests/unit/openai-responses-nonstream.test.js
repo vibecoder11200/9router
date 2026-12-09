@@ -9,6 +9,7 @@ vi.mock("@/lib/usageDb.js", () => ({
 const { FORMATS } = await import("../../open-sse/translator/formats.js");
 const { translateNonStreamingResponse } = await import("../../open-sse/handlers/chatCore/nonStreamingHandler.js");
 const { handleForcedSSEToJson } = await import("../../open-sse/handlers/chatCore/sseToJsonHandler.js");
+const usageDb = await import("@/lib/usageDb.js");
 
 // A chat.completion body as returned by a chat-native upstream (e.g. op-ericding)
 const CHAT_TOOL_BODY = {
@@ -144,5 +145,98 @@ describe("forced-SSE JSON path for a Responses-API client behind a chat upstream
     const json = await result.response.json();
     expect(json.object).toBe("chat.completion");
     expect(json.choices[0].message.tool_calls[0].function.name).toBe("shell");
+  });
+});
+
+describe("forced-SSE JSON path for a Responses-API client behind Codex", () => {
+  const CODEX_USAGE = {
+    input_tokens: 100,
+    input_tokens_details: { cached_tokens: 80 },
+    output_tokens: 5,
+    total_tokens: 105
+  };
+
+  const responsesSSE = (usage) => {
+    const events = [
+      `event: response.created\ndata: ${JSON.stringify({
+        type: "response.created",
+        response: { id: "resp_cache", created_at: 1700000000 }
+      })}`,
+      `event: response.output_item.done\ndata: ${JSON.stringify({
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "cached answer" }]
+        }
+      })}`,
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: { id: "resp_cache", status: "completed", usage }
+      })}`
+    ];
+    return `${events.join("\n\n")}\n\n`;
+  };
+
+  const codexCtx = (sourceFormat) => ({
+    providerResponse: new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(responsesSSE(CODEX_USAGE)));
+        controller.close();
+      }
+    }), { headers: { "content-type": "text/event-stream" } }),
+    sourceFormat,
+    targetFormat: FORMATS.OPENAI_RESPONSES,
+    provider: "codex",
+    model: "gpt-5-codex",
+    body: { model: "gpt-5-codex", messages: [] },
+    stream: false,
+    requestStartTime: Date.now(),
+    connectionId: "test-connection",
+    clientRawRequest: { endpoint: "/v1/chat/completions" },
+    trackDone: vi.fn(),
+    appendLog: vi.fn()
+  });
+
+  it("reports cached tokens without double-counting the prompt", async () => {
+    usageDb.saveRequestDetail.mockClear();
+    usageDb.saveRequestUsage.mockClear();
+
+    const result = await handleForcedSSEToJson(codexCtx(FORMATS.OPENAI));
+    expect(result.success).toBe(true);
+    const json = await result.response.json();
+
+    expect(json.usage).toEqual({
+      prompt_tokens: 100,
+      completion_tokens: 5,
+      total_tokens: 105,
+      prompt_tokens_details: { cached_tokens: 80 }
+    });
+
+    expect(usageDb.saveRequestUsage).toHaveBeenCalledTimes(1);
+    expect(usageDb.saveRequestUsage.mock.calls[0][0].tokens).toMatchObject({
+      prompt_tokens: 100,
+      completion_tokens: 5,
+      cached_tokens: 80
+    });
+
+    expect(usageDb.saveRequestDetail).toHaveBeenCalledTimes(1);
+    const detail = usageDb.saveRequestDetail.mock.calls[0][0];
+    expect(detail.tokens).toMatchObject({
+      prompt_tokens: 100,
+      completion_tokens: 5,
+      cached_tokens: 80,
+      prompt_tokens_details: { cached_tokens: 80 }
+    });
+  });
+
+  it("keeps input_tokens_details when the client speaks Responses", async () => {
+    const result = await handleForcedSSEToJson(codexCtx(FORMATS.OPENAI_RESPONSES));
+    expect(result.success).toBe(true);
+    const json = await result.response.json();
+
+    expect(json.usage.input_tokens).toBe(100);
+    expect(json.usage.input_tokens_details).toEqual({ cached_tokens: 80 });
   });
 });

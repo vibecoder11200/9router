@@ -427,6 +427,15 @@ export default function ConnectionsCard({ providerId, isOAuth, loginProviderId =
                 />
               </div>
             )}
+            <span className="text-xs text-text-muted font-medium">Session Sticky</span>
+            <Toggle
+              checked={providerStrategy === "session-sticky"}
+              onChange={(enabled) => {
+                const strategy = enabled ? "session-sticky" : null;
+                setProviderStrategy(strategy);
+                saveStrategy(strategy, providerStickyLimit);
+              }}
+            />
           </div>
         </div>
 
