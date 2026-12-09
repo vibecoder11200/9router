@@ -1,3 +1,22 @@
+# v0.6.97 (2026-12-10)
+
+A cache-accounting release. The gateway now reports what the provider actually cached, keeps a conversation on the account that already caches it, and stops translating away the key a client sends. The visible effect is that a warm prompt shows its cached tokens on every transport, not only while streaming, and a session keeps the same upstream account between turns.
+
+## Fixes
+- **Forced SSE to JSON keeps the cache counters**: `streamToJsonConverter` preserves the whole `usage` object instead of copying only the three totals, and `sseToJsonHandler` reads `input_tokens_details.cached_tokens` through `extractUsageFromResponse` + `canonicalizeUsage`. The prompt count stays cache-inclusive and the cache counters are subsets, so a 32,169-token prompt with 32,000 cached reports `prompt_tokens: 32169` and `cached_tokens: 32000` instead of 0 or 64,169. The same numbers now reach the client (`prompt_tokens_details`), the usage database and `requestDetails`.
+- **`prompt_cache_key` survives translation**: the Responses-to-Chat and Responses-format converters deleted the key, so a client that sent one lost it before the upstream call. It is preserved in both directions; the provider strip list still removes it where an upstream rejects unknown fields.
+- **A combo no longer invents a session**: the combo branch resolved its sticky-model session through the general resolver, which falls back to a random id when the client sends nothing. It now uses the routing resolver, which returns null instead, so a stateless caller rotates deterministically instead of writing a new sticky entry per request.
+
+## Features
+- **Session-sticky account routing**: a new `session-sticky` strategy hashes the session over the sorted account ids, so the same conversation keeps the account that holds its warm prefix cache while different conversations spread across accounts. It performs no write on the request path, and falls back to the existing round-robin behaviour when a request carries no session signal. The strategy is available globally on the profile page and per provider on the provider page and its connections card.
+- **Session-sticky combos**: a round-robin combo now starts from a model derived from the combo and session, leaving the global rotation counter untouched, so a conversation stops changing model mid-flight.
+- **Session id on the DONE line**: every `DONE` log line carries a short session id next to the cache counts, which makes a drifting prefix visible per conversation without a new database column.
+
+## Tests
+- `auth-session-sticky` covers same-session stability, distribution across sessions, failover when the chosen account is excluded, the no-session fallback and a per-provider override.
+- `responses-prompt-cache-key-3216` asserts preservation in both converters; `openai-responses-nonstream` keeps its two regression tests for cache-inclusive prompt accounting; `combo-routing` adds the session-sticky start model, the untouched global counter and the no-session path.
+- The four affected files pass 26/26. A full `tests/unit` run fails the same 25 files as the pre-change tree, so no new failures were introduced.
+
 # v0.6.96 (2026-12-09)
 
 Upstream decolua/9router v0.5.128 (41 commits, 131 files) migrated into the fork, plus one commit the previous migration's range missed. Claude OAuth now presents one coherent client identity, Antigravity requests are fingerprinted like the native IDE and answer a repeated 429 locally, Azure gained per-connection deployment pools, and OAuth connections can be refreshed in place.
