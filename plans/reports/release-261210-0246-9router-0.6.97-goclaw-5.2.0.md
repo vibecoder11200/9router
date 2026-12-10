@@ -49,12 +49,35 @@ Nội dung release (theo `CHANGELOG.md`): capability `PromptCache` tách khỏi 
 
 Artefact: tag `v5.2.0` trỏ `cff947ec` (commit release prep), GitHub Release với 5 binary (linux/darwin amd64+arm64, windows amd64) và `CHECKSUMS.sha256`. Docker multi-arch đã push xong: `ghcr.io/qkhalk/goclaw:v5.2.0` (`sha256:f9d5bd81…`) và `ghcr.io/qkhalk/goclaw:v5.2.0-full` (`sha256:458aa029…`). Workflow run `48389763496` kết thúc success sau khoảng 34 phút.
 
+## Deploy goclaw 5.2.0 lên anserver-dell
+
+Máy `100.94.79.43` (Ubuntu 24.04, Docker 29.10.1) chạy goclaw bằng compose tại `/opt/goclaw` với ba file: `docker-compose.yml`, `docker-compose.postgres.yml`, `docker-compose.redis.yml`. Trước khi deploy, container `goclaw-goclaw-1` báo `v5.1.0 (commit 252ee7f)`; đây là image `goclaw:local-deps` dựng từ `Dockerfile.overlay` — base `ghcr.io/qkhalk/goclaw:v5.1.0` cộng binary tự build trong `deps/goclaw-fixed` và bộ deps Alpine cho skill system (postgresql-client, nmap, nikto, pandoc, testssl.sh, hping3…).
+
+Các bước đã chạy:
+
+1. Backup DB trước mọi thay đổi: `pg_dump -Fc` ra `/opt/goclaw/backups/goclaw-20261210-0958.dump` (4.9 MB). Ledger lúc đó: upstream 99, fork 31, data 72.
+2. Giữ đường lui: `docker tag goclaw:local-deps goclaw:local-deps-v5.1.0-rollback`, và sao lưu `Dockerfile.overlay` cũ thành `backups/Dockerfile.overlay.20261210-1009.bak`.
+3. Sửa `Dockerfile.overlay`: base `v5.1.0` → `v5.2.0`, bỏ `COPY deps/goclaw-fixed /app/goclaw` vì image chính thức đã chứa đúng binary v5.2.0. Phần cài deps giữ nguyên.
+4. `docker pull ghcr.io/qkhalk/goclaw:v5.2.0` (digest `sha256:f9d5bd81…` khớp bản release), build `goclaw:local-deps-v5.2.0` (`dd7851df…`), kiểm binary trong image bằng `goclaw version` → `v5.2.0 (protocol 3)`.
+5. Tag image mới thành `goclaw:local-deps`, recreate riêng service goclaw bằng `docker compose … up -d --no-deps goclaw` (postgres và redis không bị đụng).
+
+Kết quả kiểm chứng:
+
+- Container `Up 36 minutes (healthy)`, `RestartCount=0`, healthcheck healthy, `/` và `/health` trả 200 trên `127.0.0.1:18790`.
+- `goclaw version` → `goclaw v5.2.0 (protocol 3)`; log gateway báo `version=v5.2.0 protocol=3 tools=68 channels=[telegram]`, các ticker và channel khởi động bình thường.
+- Không có migration nào chạy: ledger vẫn 99/31/72, đúng như release note "No schema change".
+- Dữ liệu còn nguyên: 2 agent, 1 provider, 7 session.
+
+Đường rollback: `docker tag goclaw:local-deps-v5.1.0-rollback goclaw:local-deps && docker compose … up -d --no-deps goclaw`; nếu cần lùi cả dữ liệu thì `pg_restore` file dump ở trên (chỉ dùng khi thật sự phải lùi, vì container mới không ghi schema).
+
+Lưu ý: repo `/opt/goclaw` vẫn đứng ở `5515ebf4`, không được cập nhật trong lần deploy này. Bản đang chạy lấy từ image GHCR nên không phụ thuộc checkout đó; chỉ khi ai build lại bằng `Dockerfile` (không phải overlay) thì mới ra bản cũ. Log còn hai cảnh báo cấu hình có sẵn từ trước: `security.default_db_password` và `security.cors_open`.
+
 ## Việc còn lại
 
-- Deploy 9router lên server `nullbox` (đang chạy 0.6.95) và goclaw lên `goclaw-goclaw-1` nếu muốn dùng bản mới; cả hai pipeline release chỉ publish artefact, không đụng server.
+- Deploy 9router lên server `nullbox` (đang chạy 0.6.95) nếu muốn dùng bản mới; pipeline release chỉ publish artefact, không đụng server.
 - Đo lại phép thử chéo streaming/non-streaming sau khi deploy để xác nhận `cached_tokens` khớp giữa hai transport.
 - Hai hạng mục đã biết là chưa làm: freeze toolset trong session (policy của agent loop) và control `prompt_cache` trên web UI của goclaw.
 
 ## Câu hỏi mở
 
-- Có muốn tôi deploy 9router 0.6.97 và goclaw 5.2.0 lên hai server đang chạy không, hay để anh tự làm theo lịch?
+- Có muốn deploy 9router 0.6.97 lên `nullbox` luôn không, và có muốn tôi cập nhật checkout `/opt/goclaw` lên `v5.2.0` để lần build sau không lệch không?
