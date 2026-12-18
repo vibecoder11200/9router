@@ -46,6 +46,8 @@ import { waitForSocksPortOpen } from "@/lib/xray/tester.js";
 import { emitAlert, EVENT_TYPES, SEVERITY } from "@/lib/alerts";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { isModelDisabled, DISABLED_MODEL_HTTP_STATUS, disabledModelMessage } from "../services/disabledModelGate.js";
+import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 
 // Max times a single request will retry after a managed-pool *connection*
 // failure (SOCKS port down during a rotation's teardown/respawn window). These
@@ -331,6 +333,21 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   }
 
   const { provider, model } = modelInfo;
+
+  // Disabled-model gate (fail-fast, zero upstream cost): the listing surfaces
+  // already hide these ids, but a client that calls the id directly used to
+  // still burn credentials + proxy egress + a lane slot before upstream
+  // answered. Refuse here — before any credential lookup — with an error that
+  // names the flag, so background callers (skill-hint compressors, bots
+  // cycling model lists) stop retrying a model the user switched off.
+  if (await isModelDisabled(provider, model)) {
+    const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
+    log.warn("CHAT", `Refused disabled model ${alias}/${model} — enable it on the provider page to route`);
+    return errorResponse(
+      DISABLED_MODEL_HTTP_STATUS,
+      disabledModelMessage(alias, model),
+    );
+  }
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
