@@ -200,6 +200,19 @@ describe("disabled-model gate at the chat routing layer", () => {
     expect(harness.attempts).toHaveLength(0);
   });
 
+  it("refuses a disabled model even with a thinking suffix (model(low))", async () => {
+    // chatCore only unwraps the suffix AFTER the gate — the gate must
+    // normalize first or a suffixed call bypasses the disabled flag.
+    harness.disabledRows = { oc: ["muse-spark-1.2-contributor-free"] };
+    const res = await handleChat(chatRequest("oc/muse-spark-1.2-contributor-free(minimal)"));
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    // The message names the base id, not the suffixed form.
+    expect(body.error.message).toContain("muse-spark-1.2-contributor-free");
+    expect(body.error.message).not.toContain("(minimal)");
+    expect(harness.attempts).toHaveLength(0);
+  });
+
   it("lets a non-disabled sibling model through to the upstream attempt", async () => {
     harness.disabledRows = { oc: ["muse-spark-1.2-contributor-free"] };
     const res = await handleChat(chatRequest("oc/mimo-v2.6-flash-free"));
