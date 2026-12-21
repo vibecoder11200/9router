@@ -15,7 +15,7 @@ export {
   stampProxyEntryUsed,
   setEntryCooldown,
   normalizeCooldownUntil,
-  getApiKeys, getApiKeyById, getApiKeyByKey, createApiKey, updateApiKey, deleteApiKey, validateApiKey, rekeyApiKey, getApiKeyRow,
+  getApiKeys, getApiKeyById, getApiKeyByKey, createApiKey, updateApiKey, deleteApiKey, validateApiKey, rekeyApiKey, getApiKeyRow, getApiKeyHashNameMap,
   getCombos, getComboById, getComboByName,
   createCombo, updateCombo, deleteCombo,
   getModelAliases, setModelAlias, deleteModelAlias,
