@@ -413,7 +413,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // External abort (probe timeout via withProbeTimeout): route it into this
   // request's own controller so a hung upstream dies at the deadline instead
-  // of holding the pending slot until the 60s force-stop.
+  // of holding the pending slot until the 15-minute idle force-stop.
   if (abortSignal) {
     if (abortSignal.aborted) streamController.abort();
     else abortSignal.addEventListener("abort", () => streamController.abort(), { once: true });

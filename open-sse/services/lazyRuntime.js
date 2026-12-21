@@ -159,7 +159,7 @@ async function load(pkg) {
   // reinstall below would keep importing a file the reinstall deletes.
   if (!isBelowFloor(readRuntimeVersion(pkg), LAZY_DEP_VERSIONS[pkg])) {
     try {
-      return unwrapCjsNamespace(await import(/* webpackIgnore: true */ /* @vite-ignore */ pathToFileURL(resolveRuntimeEntry(pkg)).href));
+      return unwrapCjsNamespace(await nativeImport(pathToFileURL(resolveRuntimeEntry(pkg)).href));
     } catch (error) {
       if (!isModuleMissing(error)) throw error;
     }

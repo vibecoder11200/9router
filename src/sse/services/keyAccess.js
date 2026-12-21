@@ -76,8 +76,10 @@ function keyLimitResponse(status, type, code, message, retryAfterSec) {
 /** 401 when the key is expired, 429 when it is over its limit, else null.
  * `rawKey` (fork S7) is the key as the client sent it — usage rows key by the
  * RAW key while `record.key` is only the masked display value, so the meter
- * must sum by the raw key (falling back to the record's keyHash). */
-export async function checkKeyLimits(record, rawKey = null, now = new Date()) {
+ * must sum by the raw key. There is deliberately NO keyless fallback: rowToKey
+ * never exposes keyHash, so metering the masked display value would match
+ * nothing and read 0 spend — fail-open for an over-limit key. */
+export async function checkKeyLimits(record, rawKey, now = new Date()) {
   const name = record.name || record.id;
   if (isKeyExpired(record, now)) {
     log.warn("AUTH", `key-limits: key "${name}" expired at ${record.expiresAt}`);
@@ -85,9 +87,7 @@ export async function checkKeyLimits(record, rawKey = null, now = new Date()) {
       `API key "${name}" expired at ${record.expiresAt}.`);
   }
   if (!record.limit) return null;
-  const usage = rawKey
-    ? await getApiKeyPeriodUsage(rawKey, record.limit.reset, now)
-    : await getApiKeyPeriodUsage(record.key, record.limit.reset, now, record.keyHash || null);
+  const usage = await getApiKeyPeriodUsage(rawKey, record.limit.reset, now);
   const status = keyLimitStatus(record, usage, now);
   if (!status.blocked) return null;
   const { type, value, reset } = record.limit;

@@ -19,11 +19,15 @@ export async function GET() {
     // window's distinct usage keys against it.
     const hashById = new Map([...(await getApiKeyHashNameMap()).entries()].map(([hash, meta]) => [meta.id, hash]));
     for (const k of keys) {
-      const usage = k.limit ? await getApiKeyPeriodUsage(k.key, k.limit.reset, undefined, hashById.get(k.id) || null) : null;
-      k.limitStatus = keyLimitStatus(k, usage);
+      if (!k.limit) continue;
+      const hash = hashById.get(k.id) || null;
+      // Corrupted rows (hash missing from the map) would silently meter 0 —
+      // warn so an unmetered limit stays observable.
+      if (!hash) console.warn(`api/keys: key ${k.id} has a limit but no keyHash in the map; meter reads 0`);
+      k.limitStatus = keyLimitStatus(k, await getApiKeyPeriodUsage(k.key, k.limit.reset, undefined, hash));
     }
     // Global flag so the Endpoint page can show the re-key banner (phase-03).
-    return NextResponse.json({ keys: plainKeys, needsRekey: plainKeys.some((k) => k.needsRekey === true) });
+    return NextResponse.json({ keys, needsRekey: keys.some((k) => k.needsRekey === true) });
   } catch (error) {
     console.log("Error fetching keys:", error);
     return NextResponse.json({ error: "Failed to fetch keys" }, { status: 500 });

@@ -103,6 +103,12 @@ function fakeAdapter() {
           budgetType: params[7], budgetLimit: params[8], budgetWindow: params[9],
           softThresholdPct: params[10], hardBlock: params[11],
           needsRekey: params[12] === 1 ? 1 : 0,
+          // v0.6.98: access + note/limit/expiry appended after the fork prefix
+          // (importDb INSERT, db/index.js) — captured positionally so a column
+          // swap fails the round-trip test below instead of passing silently.
+          accessRestricted: params[13], accessAllow: params[14],
+          note: params[15], limitType: params[16], limitValue: params[17],
+          limitReset: params[18], expiresAt: params[19],
         });
         return { changes: 1 };
       }
@@ -325,5 +331,36 @@ describe("importDb adoption + needsRekey", () => {
     expect(a.needsRekeyCount).toBe(0);
     expect(b.needsRekeyCount).toBe(0);
     expect(state.adoptedFile).toBe("api-keys-hmac");
+  });
+});
+
+describe("v0.6.98 archive round-trip (access/note/limit/expiry)", () => {
+  it("restores note, parsed limit and expiry at the appended INSERT positions", async () => {
+    // Seed in DB shape (columns, not the parsed objects): exportDb reads
+    // columns and maps them into the archive's parsed `limit`/`access`
+    // objects, so this exercises the real column→object→column round-trip.
+    seedKeyRow({
+      note: "ci runners",
+      limitType: "usd", limitValue: 5, limitReset: "monthly",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      accessRestricted: 1, accessAllow: JSON.stringify(["openai/gpt-5"]),
+    });
+    const payload = await exportDb();
+    expect(payload.apiKeys[0].limit).toEqual({ type: "usd", value: 5, reset: "monthly" });
+    becomeInstallB();
+
+    await importDb(payload);
+
+    // The fake adapter stores the INSERT positionally (params 13-19 are the
+    // v0.6.98 columns appended after the fork prefix), so a swap among them —
+    // e.g. limitValue↔limitReset — fails here instead of passing silently.
+    const row = state.apiKeys.get("k1");
+    expect(row.note).toBe("ci runners");
+    expect(row.limitType).toBe("usd");
+    expect(row.limitValue).toBe(5);
+    expect(row.limitReset).toBe("monthly");
+    expect(row.expiresAt).toBe("2027-01-01T00:00:00.000Z");
+    expect(row.accessRestricted).toBe(1);
+    expect(JSON.parse(row.accessAllow)).toEqual(["openai/gpt-5"]);
   });
 });
