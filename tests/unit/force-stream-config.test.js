@@ -100,7 +100,7 @@ vi.mock("../../open-sse/utils/error.js", () => ({
 }));
 
 vi.mock("@/lib/usageDb.js", () => ({
-  trackPendingRequest: vi.fn(() => vi.fn()), /* start returns idempotent release */
+  trackPendingRequest: vi.fn(), /* upstream handle API: chatCore calls pending?.finish/touch (null-safe) */
   appendRequestLog: vi.fn(() => Promise.resolve()),
   saveRequestDetail: vi.fn(() => Promise.resolve()),
 }));

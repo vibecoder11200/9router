@@ -23,7 +23,7 @@ vi.mock("../../open-sse/utils/stream.js", () => ({
 }));
 vi.mock("../../open-sse/rtk/pxpipe.js", () => ({ compressWithPxpipe: pxpipeMock }));
 vi.mock("@/lib/usageDb.js", () => ({
-  trackPendingRequest: vi.fn(() => vi.fn()), /* start returns idempotent release */
+  trackPendingRequest: vi.fn(), /* upstream handle API: chatCore calls pending?.finish/touch (null-safe) */
   appendRequestLog: vi.fn(async () => {}),
   saveRequestDetail: vi.fn(async () => {}),
 }));

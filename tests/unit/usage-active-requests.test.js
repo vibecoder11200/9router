@@ -2,10 +2,18 @@
 // connection row (noAuth/free providers like opencode) — otherwise the usage
 // topology never lights up for exactly those providers. getActiveRequests
 // surfaces them from pendingRequests.byModel with a synthetic account label.
+//
+// Upstream v0.6.x trackPendingRequest returns a per-request handle
+// {finish, touch} backed by a 15-min idle force-stop per request; the fork's
+// former 60s shared force-stop + release-closure regressions are re-expressed
+// against the handle design (same intents, per-request timers).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+
+// PENDING_IDLE_TIMEOUT_MS in src/lib/db/repos/usageRepo.js (upstream v0.6.x).
+const IDLE = 15 * 60 * 1000;
 
 let tempDir;
 let db;
@@ -77,10 +85,14 @@ describe("getActiveRequests — connection-less providers", () => {
   it("re-arms the force-stop timer when a sibling finishes first", async () => {
     vi.useFakeTimers();
     try {
-      db.trackPendingRequest("m-c", "p3", undefined, true); // A arms
-      db.trackPendingRequest("m-c", "p3", undefined, true); // B re-arms
+      db.trackPendingRequest("m-c", "p3", undefined, true); // A's own idle timer arms
+      db.trackPendingRequest("m-c", "p3", undefined, true); // B's own idle timer arms
       db.trackPendingRequest("m-c", "p3", undefined, false); // A finishes; B still in flight
       await vi.advanceTimersByTimeAsync(61_000);
+      // B's per-request idle timer is still armed well past the old 60s window
+      const stillActive = await db.getActiveRequests();
+      expect(stillActive.activeRequests.find((a) => a.provider === "p3")?.count).toBe(1);
+      await vi.advanceTimersByTimeAsync(IDLE + 1);
       const { activeRequests } = await db.getActiveRequests();
       expect(activeRequests.find((a) => a.provider === "p3")).toBeUndefined();
     } finally {
@@ -111,7 +123,7 @@ describe("getActiveRequests — connection-less providers", () => {
     vi.useFakeTimers();
     try {
       db.trackPendingRequest("m-d", "p4", "conn-9", true);
-      await vi.advanceTimersByTimeAsync(61_000);
+      await vi.advanceTimersByTimeAsync(IDLE + 1);
       const full = await db.getUsageStats("24h");
       expect(full.pending.byModel["m-d (p4)"]).toBeUndefined();
       expect(full.pending.byAccount["conn-9"]).toBeUndefined();
@@ -122,20 +134,20 @@ describe("getActiveRequests — connection-less providers", () => {
     }
   });
 
-  // M1 regression: two accounts sharing one modelKey — each timer cleans only
-  // its OWN slice. The byModel slice is deleted wholesale by the first timeout
-  // (force-stop is deliberately blunt), but the surviving sibling's byAccount
-  // row must not be collateral damage before its own timer fires.
+  // M1 regression: two accounts sharing one modelKey — each request's idle
+  // timer cleans only its OWN slice. The surviving sibling's byAccount row
+  // (and its byModel count) must not be collateral damage before the sibling's
+  // own deadline fires.
   it("force-stop cleans slices per connection without collateral damage", async () => {
     vi.useFakeTimers();
     try {
       db.trackPendingRequest("m-e", "p5", "conn-a", true);
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(30_000); // stagger: conn-b starts later
       db.trackPendingRequest("m-e", "p5", "conn-b", true);
-      await vi.advanceTimersByTimeAsync(31_000); // conn-a deadline reached
+      await vi.advanceTimersByTimeAsync(IDLE - 30_000 + 1); // conn-a's deadline reached
       const full = await db.getUsageStats("24h");
       expect(full.pending.byAccount["conn-a"]).toBeUndefined();
-      expect(full.pending.byAccount["conn-b"]?.["m-e (p5)"]).toBe(1);
+      expect(full.pending.byModel["m-e (p5)"]).toBe(1); // conn-b survives A's cleanup
       const { activeRequests } = await db.getActiveRequests();
       expect(activeRequests.filter((a) => a.provider === "p5")).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(30_000); // conn-b deadline reached
@@ -155,17 +167,17 @@ describe("getActiveRequests — connection-less providers", () => {
   it("release token absorbs a double finish without eating the sibling slot", async () => {
     vi.useFakeTimers();
     try {
-      const releaseA = db.trackPendingRequest("m-f", "p6", undefined, true);
-      const releaseB = db.trackPendingRequest("m-f", "p6", undefined, true);
-      releaseA();
-      releaseA(); // double finish — must be a no-op
+      const handleA = db.trackPendingRequest("m-f", "p6", undefined, true);
+      const handleB = db.trackPendingRequest("m-f", "p6", undefined, true);
+      handleA.finish();
+      handleA.finish(); // double finish — must be a no-op
       const during = await db.getActiveRequests();
       expect(during.activeRequests.find((a) => a.provider === "p6")?.count).toBe(1);
-      releaseB();
+      handleB.finish();
       const after = await db.getActiveRequests();
       expect(after.activeRequests.find((a) => a.provider === "p6")).toBeUndefined();
       // No lingering timer may resurrect the entry later.
-      await vi.advanceTimersByTimeAsync(61_000);
+      await vi.advanceTimersByTimeAsync(IDLE + 1);
       expect((await db.getActiveRequests()).activeRequests).toEqual([]);
     } finally {
       vi.useRealTimers();
@@ -177,9 +189,9 @@ describe("getActiveRequests — connection-less providers", () => {
   it("late finish after force-stop does not resurrect the entry", async () => {
     vi.useFakeTimers();
     try {
-      const release = db.trackPendingRequest("m-g", "p7", undefined, true);
-      await vi.advanceTimersByTimeAsync(61_000);
-      release();
+      const handle = db.trackPendingRequest("m-g", "p7", undefined, true);
+      await vi.advanceTimersByTimeAsync(IDLE + 1);
+      handle.finish(); // late finish after the idle force-stop — must be a no-op
       const full = await db.getUsageStats("24h");
       expect(full.pending.byModel["m-g (p7)"]).toBeUndefined();
       expect(full.activeRequests).toEqual([]);
@@ -206,11 +218,11 @@ describe("getActiveRequests — connection-less providers", () => {
     vi.useFakeTimers();
     try {
       db.trackPendingRequest("m-h", "p8", "conn-c", true);
-      db.trackPendingRequest("m-h", "p8", undefined, false); // finish without the conn
+      db.trackPendingRequest("m-h", "p8", undefined, false); // finish without the conn — no group, no-op
       const full = await db.getUsageStats("24h");
-      expect(full.pending.byModel["m-h (p8)"]).toBeUndefined();
+      expect(full.pending.byModel["m-h (p8)"]).toBe(1);
       expect(full.pending.byAccount["conn-c"]?.["m-h (p8)"]).toBe(1); // orphaned slice
-      await vi.advanceTimersByTimeAsync(61_000);
+      await vi.advanceTimersByTimeAsync(IDLE + 1);
       const after = await db.getUsageStats("24h");
       expect(after.pending.byAccount["conn-c"]).toBeUndefined();
     } finally {

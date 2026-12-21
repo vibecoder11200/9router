@@ -15,7 +15,7 @@ vi.mock("@/lib/usageDb.js", () => ({
   saveRequestDetail: vi.fn(async () => {}),
   saveRequestUsage: vi.fn(async () => {}),
   appendRequestLog: vi.fn(async () => {}),
-  trackPendingRequest: vi.fn(() => vi.fn()), /* start returns idempotent release */
+  trackPendingRequest: vi.fn(), /* upstream handle API: chatCore calls pending?.finish/touch (null-safe) */
 }));
 
 const enc = new TextEncoder();

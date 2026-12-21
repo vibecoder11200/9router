@@ -64,7 +64,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamError, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, abortSignal }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamError, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, abortSignal }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -346,9 +346,18 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     xf.push(`PONYTAIL:${ponytailLevel}`);
   }
 
-  // Custom prompt: user-authored instruction, independent of the savers above
-  if (customPromptEnabled && injectCustomPrompt(translatedBody, finalFormat, customPrompt)) {
-    xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
+  // Keep examples out of the original request, session detection and compression.
+  if (customPromptEnabled) {
+    const pairs = body.previous_response_id || body.conversation ? null : customPromptPairs;
+    const originalInput = translatedBody.input;
+    if (injectCustomPrompt(translatedBody, finalFormat, customPrompt, pairs)) {
+      xf.push(`CUSTOMPROMPT:${customPrompt?.trim().length || 0}c${pairs?.length ? `+${pairs.length}pairs` : ""}`);
+      // Codex derives its cache key from the first assistant turn unless given the original session.
+      if (provider === "codex" && pairs?.length && originalInput !== translatedBody.input &&
+          !translatedBody.prompt_cache_key && sessionSeed && sessionSeed !== connectionId) {
+        translatedBody.prompt_cache_key = sessionSeed;
+      }
+    }
   }
 
   // PXPIPE: image bulky context (Claude-format bodies only), last saver before dispatch
@@ -374,12 +383,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Background probes (xray model filter) are not user traffic: they must not
   // take a live "active request" slot, or a long filter run keeps the usage
   // topology's beam lit with nobody asking for anything. Same policy the chat
-  // handler already applies to its traffic-quiet gate.
+  // handler already applies to its traffic-quiet gate. Null pending keeps
+  // every `pending?.…` finish/touch site below a no-op for probes.
   const internalProbe = clientRawRequest?.headers?.["x-9r-internal"] === "xray-model-filter";
-  // start → per-request release token; every finish site below releases once
-  // (idempotent), so flush/onDisconnect/onError races cannot underflow the
-  // shared counter into a sibling's slot.
-  const releasePending = internalProbe ? () => { } : trackPendingRequest(model, provider, connectionId, true);
+  // Per-request handle: finish is one-shot per request, touch refreshes the
+  // idle deadline — concurrent same-key requests can never underflow each other.
+  const pending = internalProbe ? null : trackPendingRequest(model, provider, connectionId, true);
+  const trackDone = () => pending?.finish();
   appendRequestLog({ model, provider, connectionId, status: "PENDING" }).catch(() => { });
 
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
@@ -387,11 +397,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   const streamController = createStreamController({
     onDisconnect: (reason) => {
-      releasePending();
       if (onDisconnect) onDisconnect(reason);
     },
+    onFinish: trackDone,
+    onActivity: pending?.touch,
     onError: (error) => {
-      releasePending();
       // Mid-stream connection deaths (undici `TypeError: terminated`) land
       // here AFTER handleChatCore already resolved success — the caller's
       // result-failure handling never sees them. Forward so flaky-proxy
@@ -456,6 +466,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       model,
       body: translatedBody,
       stream,
+      clientRequestedStreaming,
       credentials,
       providerSessionId: sessionSeed,
       clientTool,
@@ -475,7 +486,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
-    releasePending(true);
+    pending?.finish(true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -533,6 +544,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             model,
             body: translatedBody,
             stream,
+            clientRequestedStreaming,
             credentials,
             providerSessionId: sessionSeed,
             clientTool,
@@ -557,8 +569,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Provider returned error
   if (!providerResponse.ok) {
-    releasePending(true);
-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
+    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
+      .finally(() => pending?.finish(true));
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -582,7 +594,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
-  const trackDone = () => releasePending();
+  pending?.touch();
 
   // Provider forced streaming but client wants JSON. The Responses wire always
   // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
@@ -603,13 +615,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Streaming response
   const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
   // Release-on-throw insurance: if wiring the stream fails before the pipe's
-  // own flush/onDisconnect/onError finish sites run, the pending slot would
-  // otherwise linger until the 60s force-stop.
+  // own onTerminal/onFinish finish sites run, the pending handle would
+  // otherwise linger until the idle force-stop.
   try {
-    return await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials, pendingRelease: releasePending });
-  } catch (e) {
-    releasePending();
-    throw e;
+    return await handleStreamingResponse({
+      ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
+      reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
+      onStreamComplete, onTerminal: trackDone,
+    });
+  } catch (error) {
+    pending?.finish(true);
+    throw error;
   }
 }
 

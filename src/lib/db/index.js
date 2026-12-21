@@ -59,9 +59,9 @@ export {
 // Local import (NOT just the re-export below): exportDb computes keyHash for
 // legacy rows. Since S7 the re-export created no local binding and exportDb
 // threw ReferenceError on any database holding at least one API key.
-import { hashApiKey, maskApiKey } from "./repos/apiKeysRepo.js";
+import { hashApiKey, maskApiKey, limitToColumns } from "./repos/apiKeysRepo.js";
 export {
-  getApiKeys, getApiKeyById, getApiKeyByKey, createApiKey, updateApiKey, deleteApiKey, validateApiKey,
+  getApiKeys, getApiKeyById, getApiKeyByKey, createApiKey, updateApiKey, deleteApiKey, validateApiKey, getApiKeyPeriodUsage,
   rekeyApiKey,
   getApiKeyRow, getApiKeyHashNameMap,
   hashApiKey, maskApiKey,
@@ -92,7 +92,7 @@ export {
 
 // Usage
 export {
-  statsEmitter, trackPendingRequest, markRequestError, getActiveRequests,
+  statsEmitter, trackPendingRequest, markRequestError, getActiveRequests, getActiveProviders,
   saveRequestUsage, getUsageHistory, getUsageStats, getChartData,
   appendRequestLog, getRecentLogs,
 } from "./repos/usageRepo.js";
@@ -158,7 +158,7 @@ export async function exportDb(options = {}) {
       // backup restores as an already-migrated row.
       keyHash: r.keyHash || hashApiKey(r.key),
       key: r.keyHash ? r.key : maskApiKey(r.key),
-      name: r.name, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt,
+      name: r.name, note: r.note || null, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt,
       // Phase-08 budget config must survive export/import round-trips.
       budgetType: r.budgetType ?? "off",
       budgetLimit: Number(r.budgetLimit) || 0,
@@ -170,6 +170,10 @@ export async function exportDb(options = {}) {
       needsRekey: r.needsRekey === 1 || r.needsRekey === true ? 1 : 0,
       // Upstream v0.5.99: per-key access control rides along as an object.
       access: keyAccessFromColumns(r.accessRestricted, r.accessAllow),
+      // Upstream v0.6.x: per-key usage limit + expiry round-trip as the
+      // parsed limit object (same shape the KeyEditor submits).
+      limit: r.limitType ? { type: r.limitType, value: Number(r.limitValue) || 0, reset: r.limitReset || null } : null,
+      expiresAt: r.expiresAt || null,
     })),
     combos: db.all(`SELECT * FROM combos`).map((r) => ({ id: r.id, name: r.name, kind: r.kind, models: parseJson(r.models, []), createdAt: r.createdAt, updatedAt: r.updatedAt })),
     modelAliases: {},
@@ -416,10 +420,17 @@ async function doImportDb(payload, options = {}) {
         access = checked.value;
       }
       const accessCols = keyAccessToColumns(access);
+      // Upstream v0.6.x: per-key usage limit + expiry. Archives carry the
+      // parsed `limit` object; a raw-column fallback covers hand-edited
+      // archives, and older archives without either restore unlimited.
+      // Column order keeps the fork's pre-v0.6.98 prefix (id…accessAllow) so
+      // positional param layouts in archive/portability tests stay stable;
+      // note/limit/expiry append at the end.
+      const limit = k.limit ?? (k.limitType ? { type: k.limitType, value: Number(k.limitValue) || 0, reset: k.limitReset || null } : null);
       db.run(
         `INSERT OR REPLACE INTO apiKeys(id, key, keyHash, name, machineId, isActive, createdAt,
           budgetType, budgetLimit, budgetWindow, softThresholdPct, hardBlock, needsRekey,
-          accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           k.id, k.key, k.keyHash || null, k.name || null, k.machineId || null,
           k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString(),
@@ -429,6 +440,8 @@ async function doImportDb(payload, options = {}) {
           k.hardBlock === 1 || k.hardBlock === true ? 1 : 0,
           (k.needsRekey === 1 || k.needsRekey === true || inert) ? 1 : 0,
           accessCols.accessRestricted, accessCols.accessAllow,
+          k.note || null,
+          ...limitToColumns(limit), k.expiresAt || null,
         ]
       );
     }

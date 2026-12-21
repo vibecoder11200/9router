@@ -5,6 +5,16 @@ import { getOrCreateInstallSecret } from "@/lib/auth/installSecret.js";
 // Upstream v0.5.99: per-key access control column helpers.
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
+import { isKeyExpired, limitPeriodBounds } from "@/shared/utils/keyLimits.js";
+
+function limitFromColumns(row) {
+  if (!row.limitType || !(row.limitValue > 0)) return null;
+  return { type: row.limitType, value: row.limitValue, reset: row.limitReset || "never" };
+}
+
+export function limitToColumns(limit) {
+  return limit ? [limit.type, limit.value, limit.reset] : [null, null, null];
+}
 
 // S7: raw API keys are never stored. Lookup key = HMAC-SHA256(raw key,
 // per-install secret); the legacy plaintext `key` column survives only as a
@@ -35,6 +45,7 @@ function rowToKey(row) {
     // API never expose it.
     key: row.keyHash ? row.key : maskApiKey(row.key),
     name: row.name,
+    note: row.note || null,
     machineId: row.machineId,
     isActive: row.isActive === 1 || row.isActive === true,
     createdAt: row.createdAt,
@@ -52,6 +63,8 @@ function rowToKey(row) {
     needsRekey: row.needsRekey === 1 || row.needsRekey === true,
     // Upstream v0.5.99: per-key access control (unrestricted by default).
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow),
+    limit: limitFromColumns(row),
+    expiresAt: row.expiresAt || null,
   };
 }
 
@@ -97,7 +110,7 @@ export async function getApiKeyByKey(key) {
   return rowToKey(await getApiKeyRow(key));
 }
 
-export async function createApiKey(name, machineId) {
+export async function createApiKey(name, machineId, limits = {}) {
   if (!machineId) throw new Error("machineId is required");
   const db = await getAdapter();
   const { generateApiKeyWithMachine } = await import("@/shared/utils/apiKey");
@@ -105,16 +118,20 @@ export async function createApiKey(name, machineId) {
   const apiKey = {
     id: uuidv4(),
     name,
+    note: null,
     key: maskApiKey(result.key), // stored masked; the raw key is returned ONCE below
     machineId,
     isActive: true,
     createdAt: new Date().toISOString(),
     access: { restricted: false, allow: [] },
+    limit: limits.limit || null,
+    expiresAt: limits.expiresAt || null,
   };
   const cols = keyAccessToColumns(KEY_ACCESS_UNRESTRICTED);
   db.run(
-    `INSERT INTO apiKeys(id, key, keyHash, name, machineId, isActive, createdAt, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [apiKey.id, apiKey.key, hashApiKey(result.key), apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow]
+    `INSERT INTO apiKeys(id, key, keyHash, name, machineId, isActive, createdAt, accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [apiKey.id, apiKey.key, hashApiKey(result.key), apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, apiKey.note,
+      ...limitToColumns(apiKey.limit), apiKey.expiresAt]
   );
   // Full key only in the creation result, so the UI can show it exactly once.
   return { ...apiKey, key: result.key };
@@ -169,13 +186,16 @@ export async function updateApiKey(id, data) {
     db.run(
       `UPDATE apiKeys SET name = ?, machineId = ?, isActive = ?,
         budgetType = ?, budgetLimit = ?, budgetWindow = ?, softThresholdPct = ?, hardBlock = ?,
-        accessRestricted = ?, accessAllow = ?
+        accessRestricted = ?, accessAllow = ?,
+        note = ?, limitType = ?, limitValue = ?, limitReset = ?, expiresAt = ?
         WHERE id = ?`,
       [
         merged.name, merged.machineId, merged.isActive ? 1 : 0,
         next.budgetType, next.budgetLimit, next.budgetWindow,
         next.softThresholdPct, next.hardBlock,
         cols.accessRestricted, cols.accessAllow,
+        merged.note || null,
+        ...limitToColumns(merged.limit), merged.expiresAt || null,
         id,
       ]
     );
@@ -255,6 +275,38 @@ export async function getApiKeyRow(key) {
 
 export async function validateApiKey(key) {
   const row = await getApiKeyRow(key);
-  if (!row) return false;
+  if (!row || isKeyExpired(row)) return false;
   return row.isActive === 1 || row.isActive === true;
+}
+
+/**
+ * Spend of `key` in its limit's current reset period: { cost, tokens }.
+ * Upstream v0.6.x. Fork S7 adaptation: usage rows key by the RAW key, so
+ * callers holding only the masked display key (dashboard listings) pass the
+ * row's `keyHash` instead — the window's DISTINCT usage keys are hashed in JS
+ * (an install has a handful of keys, so this stays cheap) and the matching
+ * rows are summed. With neither a matching raw key nor a hash the spend is 0.
+ */
+export async function getApiKeyPeriodUsage(key, reset, now = new Date(), keyHash = null) {
+  const db = await getAdapter();
+  const { start } = limitPeriodBounds(reset, now);
+  const timeFilter = start ? " AND timestamp >= ?" : "";
+  const timeArgs = start ? [start.toISOString()] : [];
+  let matchFilter = "AND apiKey = ?";
+  let matchArgs = [key];
+  if (keyHash) {
+    const distinct = db.all(
+      `SELECT DISTINCT apiKey FROM usageHistory WHERE apiKey IS NOT NULL${timeFilter}`,
+      timeArgs
+    ).map((r) => r.apiKey).filter((k) => hashApiKey(k) === keyHash);
+    if (!distinct.length) return { cost: 0, tokens: 0 };
+    matchFilter = `AND apiKey IN (${distinct.map(() => "?").join(", ")})`;
+    matchArgs = distinct;
+  }
+  const row = db.get(
+    `SELECT COALESCE(SUM(cost), 0) AS cost, COALESCE(SUM(promptTokens + completionTokens), 0) AS tokens
+     FROM usageHistory WHERE 1=1${timeFilter} ${matchFilter}`,
+    [...timeArgs, ...matchArgs]
+  );
+  return { cost: row?.cost || 0, tokens: row?.tokens || 0 };
 }

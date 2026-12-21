@@ -68,7 +68,7 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
           disabled={!hasActiveProviders}
           className={`shrink-0 px-3 py-2 rounded-lg border text-sm transition-colors ${
             hasActiveProviders
-              ? "bg-bg-secondary border-border text-text-main hover:border-primary cursor-pointer"
+              ? "bg-bg-secondary border-border text-text-main hover:border-brand-500 cursor-pointer"
               : "opacity-50 cursor-not-allowed border-border"
           }`}
         >

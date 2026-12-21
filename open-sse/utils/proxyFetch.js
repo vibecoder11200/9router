@@ -294,7 +294,22 @@ function maybeCloseEntry(entry) {
   closeDispatcherEntry(entry.agent);
 }
 
-async function createDispatcherEntry(normalized, insecure = false) {
+// Connection-scoped proxy resolution, exported (upstream v0.6.x) for executors
+// (cursor.js) that resolve the proxy before proxyAwareFetch runs.
+export function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
+  const enabled = proxyOptions?.enabled === true || proxyOptions?.connectionProxyEnabled === true;
+  if (!enabled) return null;
+
+  const proxyUrlRaw = normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl);
+  if (!proxyUrlRaw) return null;
+
+  const noProxy = normalizeString(proxyOptions?.noProxy ?? proxyOptions?.connectionNoProxy);
+  if (noProxy && shouldBypassByNoProxy(targetUrl, noProxy)) return null;
+
+  return normalizeProxyUrl(proxyUrlRaw);
+}
+
+async function createDispatcherEntry(normalized, insecure = false, keepAliveTimeout = 0, keepAliveMaxTimeout = 0) {
   // ProxyAgent speaks HTTP CONNECT only — SOCKS proxies (e.g. the local
   // xray socks inbound) need a SOCKS-tunnelling connector instead. Both
   // connectors curve the origin TLS ClientHello (DPI parity, upstream 736be957):
@@ -302,11 +317,16 @@ async function createDispatcherEntry(normalized, insecure = false) {
   const requestTls = { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) };
   const { createSocksDispatcher, isSocksProxyUrl } = await import("@/lib/network/socksDispatcher.js");
   const agent = isSocksProxyUrl(normalized)
-    ? createSocksDispatcher(normalized, {}, requestTls)
+    ? createSocksDispatcher(normalized, { keepAliveTimeout, keepAliveMaxTimeout }, requestTls)
     : new (await import("undici")).ProxyAgent({
         uri: normalized,
         connect: EYEBALLS_CONNECT,
         requestTls,
+        // Same keep-alive cap as the direct agent (upstream v0.6.x): an idle
+        // CONNECT tunnel the proxy or its upstream dropped without a TCP RST
+        // must not be reused.
+        keepAliveTimeout,
+        keepAliveMaxTimeout,
       });
   return { agent, refCount: 0, closeOnRelease: false };
 }
@@ -319,13 +339,15 @@ function evictOldestDispatcher() {
   if (evicted) maybeCloseEntry(evicted);
 }
 
-async function getDispatcherEntry(normalized, insecure = false) {
-  const key = `${normalized || "direct"}::${insecure ? "insecure" : "secure"}`;
+async function getDispatcherEntry(normalized, insecure = false, keepAliveTimeout = 0, keepAliveMaxTimeout = 0) {
+  // Timeouts are part of the cache key so a config change or a fresh-socket
+  // retry never lands on a differently-capped pooled tunnel.
+  const key = `${normalized || "direct"}::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}`;
   const cached = proxyDispatchers.get(key);
   if (cached) return cached;
   let creating = dispatcherCreation.get(key);
   if (!creating) {
-    creating = createDispatcherEntry(normalized, insecure)
+    creating = createDispatcherEntry(normalized, insecure, keepAliveTimeout, keepAliveMaxTimeout)
       .then((entry) => {
         evictOldestDispatcher();
         proxyDispatchers.set(key, entry);
@@ -380,9 +402,14 @@ async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAlive
  * `insecure` selects the TLS-fallback variant (skips upstream cert
  * verification) — cached separately under a `::insecure` key.
  */
-async function acquireDispatcher(proxyUrl, insecure = false) {
+async function acquireDispatcher(proxyUrl, insecure = false, forceFreshSocket = false) {
   const normalized = normalizeProxyUrl(proxyUrl);
-  const entry = await getDispatcherEntry(normalized, insecure);
+  // forceFreshSocket gets its own no-keep-alive tunnel pool (distinct cache
+  // key) so a stale-socket retry never lands on the poisoned pooled tunnel.
+  const { keepAliveTimeout, keepAliveMaxTimeout } = forceFreshSocket
+    ? { keepAliveTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS, keepAliveMaxTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS }
+    : resolveKeepAliveTimeouts();
+  const entry = await getDispatcherEntry(normalized, insecure, keepAliveTimeout, keepAliveMaxTimeout);
   entry.refCount += 1;
   return {
     agent: entry.agent,
@@ -437,7 +464,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
   const run = async (insecure) => {
     // Protocol adapters may need Node's HTTP/1 transport on the direct path.
     // Keep proxy/no-proxy resolution and strict-proxy enforcement here.
-    if (!proxyUrl && options.directFetch) return await options.directFetch(url, options);
+    if (!proxyUrl && options.directFetch) return await options.directFetch(url, forceFreshSocket ? { ...options, forceFreshSocket } : options);
     // A transport that opts in also carries the connection proxy WITH it
     // (wreq sessions are proxy-pinned) — the opencode free lane must keep its
     // impersonated ClientHello even when routed through a proxy (upstream
@@ -479,7 +506,7 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
         : await getDirectDispatcher(insecure);
       return rawFetch(url, { ...options, dispatcher });
     }
-    const { agent: dispatcher, release } = await acquireDispatcher(proxyUrl, insecure);
+    const { agent: dispatcher, release } = await acquireDispatcher(proxyUrl, insecure, forceFreshSocket);
     try {
       return await rawFetch(url, { ...options, dispatcher });
     } finally {
@@ -499,11 +526,11 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       return await run(true);
     }
 
-    // Stale keep-alive recovery: a pooled socket died before returning headers. Replay
-    // once on the fresh-socket dispatcher instead of waiting out the connect timeout.
+    // Stale keep-alive recovery: a pooled socket (direct, or a CONNECT tunnel through the
+    // proxy) died before returning headers. Replay once on the fresh-socket dispatcher
+    // instead of waiting out the connect timeout.
     if (
-      !proxyUrl
-      && !forceFreshSocket
+      !forceFreshSocket
       && !options.directFetch
       && !options.signal?.aborted
       && isBodyReplaySafe(options.body)
@@ -511,8 +538,9 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
       && isStaleSocketError(err)
     ) {
       dbg("FETCH", `stale keep-alive socket (${err.cause?.code || err.code || err.message}), retrying on fresh socket: ${url}`);
-      // strictProxy not re-threaded: this branch is direct-only
-      // (!proxyUrl && !options.directFetch), so the bridge never runs here.
+      // strictProxy callers: the retry goes through the same proxy resolution
+      // (fetchWithTlsFallback re-runs the bridges with the original proxyUrl),
+      // so a strict connection never falls back to the direct path here.
       return await fetchWithTlsFallback(url, options, proxyUrl, true);
     }
     throw err;
@@ -648,6 +676,33 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
   const proxyUrl = connectionProxyUrl || envProxyUrl;
   const forceFreshSocket = proxyOptions?.forceFreshSocket === true || options?.forceFreshSocket === true;
+
+  // Protocol adapters that own their transport (upstream v0.6.x: the Claude
+  // Code TLS wire rides wreq-js) cannot use an undici dispatcher: they drive
+  // the proxy tunnel themselves. Only adapters that declare `proxyCapable`
+  // opt in — any other adapter ignores the proxy URL and would leave over the
+  // direct interface, so they keep the undici path below. The fork's
+  // `proxyBridge` opt-in (opencode free lane) is checked separately inside
+  // fetchWithTlsFallback; the two flags select different 3rd-arg shapes.
+  if (proxyUrl && options?.directFetch?.proxyCapable === true) {
+    try {
+      const res = await options.directFetch(url, { ...options, proxyUrl, ...(forceFreshSocket ? { forceFreshSocket } : {}) }, proxyUrl);
+      // Reported only after the adapter that holds the tunnel returned.
+      const via = res?.headers?.get?.("x-9r-proxy-via");
+      dbg("PROXY", `PROXY ROUTING VERIFIED | ${safeTargetHost(targetUrl)} | transport=adapter | proxy=${via || safeProxyHost(proxyUrl)} | status=${res?.status}`);
+      return res;
+    } catch (err) {
+      if (strict && !err.proxyInfra) {
+        // Annotate, never replace: adapter guards (noRetry / statusCode /
+        // code) and the cause chain must survive the strict wrap.
+        // Idempotent: nested strict catch layers re-throw the SAME error
+        // object — without the flag guard the prefix doubles.
+        err.message = `[ProxyFetch] Proxy required but failed (strictProxy=true): ${err.message}`;
+        err.proxyInfra = true; // proxy-side outage — never lock/feed the account (chat loop)
+      }
+      throw err;
+    }
+  }
 
   // MITM DNS bypass: for known MITM-intercepted hosts, resolve real IP to avoid DNS spoof
   if (shouldBypassMitmDns(targetUrl)) {

@@ -48,6 +48,8 @@ import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../s
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { isModelDisabled, DISABLED_MODEL_HTTP_STATUS, disabledModelMessage } from "../services/disabledModelGate.js";
 import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
+import { detectClientTool } from "open-sse/utils/clientDetector.js";
+import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
 
 // Max times a single request will retry after a managed-pool *connection*
 // failure (SOCKS port down during a rotation's teardown/respawn window). These
@@ -64,6 +66,19 @@ const MAX_MANAGED_CONN_RETRIES = 2;
 // a human continues; the same 429 one IP later succeeds — rotation heals).
 const MAX_MANAGED_ROTATABLE_RETRIES = 1;
 
+// Upstream v0.6.x: Claude Code can request conversation compaction on a
+// separate model. The preference rides a gateway-private header, validated
+// against the compaction trigger headers Claude Code sends.
+function getClaudeCompactModel({ headers, endpoint }, body) {
+  const model = headers?.[CLAUDE_COMPACT_HEADER];
+  if (!model || !isValidClaudeCompactModel(model)) return null;
+  if (!/^\/(?:api\/)?v1\/(?:v1\/)?messages\/?$/.test(endpoint)) return null;
+  if (detectClientTool(headers, body) !== "claude") return null;
+  if (!CLAUDE_COMPACT_TRIGGERS.includes(headers["x-claude-code-compaction"])) return null;
+  const requestClass = headers["x-claude-code-request-class"];
+  if (requestClass && requestClass !== "compaction") return null;
+  return model.trim();
+}
 
 /**
  * Handle chat completion request
@@ -91,11 +106,19 @@ export async function handleChat(request, clientRawRequest = null) {
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
   // The capability travels in the anthropic-beta header, forwarded as-is.
-  const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
-  if (contextMarker) body.model = modelStr;
+  const { model: originalModel, contextMarker: originalMarker } = stripModelContextMarker(body.model);
+  if (originalMarker) body.model = originalModel;
 
-  // Routing-only session: null when the client sends nothing session-like, so
-  // combo stickiness is never keyed on a random per-request id.
+  const compactModel = getClaudeCompactModel(clientRawRequest, body);
+  // This per-client preference is private to the gateway, including on normal turns.
+  if (clientRawRequest.headers?.[CLAUDE_COMPACT_HEADER] !== undefined) {
+    const headers = { ...clientRawRequest.headers };
+    delete headers[CLAUDE_COMPACT_HEADER];
+    clientRawRequest = { ...clientRawRequest, headers };
+  }
+  // Routing-only session (fork): null when the client sends nothing session-like,
+  // so combo stickiness is never keyed on a random per-request id (upstream's
+  // resolveSessionIdentity derives a per-connection fallback id instead).
   const sessionId = resolveRoutingSessionId({ headers: clientRawRequest?.headers, body });
 
   // Request summary is emitted as the unified "▶" line in chatCore (has fmt/thinking/account)
@@ -130,7 +153,7 @@ export async function handleChat(request, clientRawRequest = null) {
     if (budgetResponse) return budgetResponse;
   }
 
-  if (!modelStr) {
+  if (!originalModel) {
     log.warn("CHAT", "Missing model");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
@@ -143,14 +166,22 @@ export async function handleChat(request, clientRawRequest = null) {
     : response;
 
   try {
-    // Per-key access control: a restricted key may call only its listed combos
-    // and models. Checked once on the requested target, before bypass, combo
-    // expansion and any credential lookup; an allowed combo grants the members
-    // it routes to. (Upstream v0.5.99; inside the try so a denial also ends
+    // Both targets must be authorized before bypass, combo expansion or
+    // credential lookup; an allowed combo grants the members it routes to.
+    // (Upstream v0.5.99; fork: inside the try so a denial also ends
     // live-traffic tracking cleanly.)
     const keyAccess = await getKeyAccessContext(request);
-    const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+    const keyAccessDenied = await enforceKeyAccess(keyAccess, originalModel);
     if (keyAccessDenied) return completeLiveTraffic(keyAccessDenied);
+
+  const { model: modelStr, contextMarker } = compactModel
+    ? stripModelContextMarker(compactModel)
+    : { model: originalModel, contextMarker: originalMarker };
+  if (modelStr !== originalModel) {
+    const compactDenied = await enforceKeyAccess(keyAccess, modelStr);
+    if (compactDenied) return compactDenied;
+    body.model = modelStr;
+  }
 
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
@@ -487,6 +518,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Use shared chatCore
     const chatSettings = await getSettings();
+    const { active, presets } = chatSettings.customPromptConfig || {};
+    const promptPreset = chatSettings.customPromptEnabled && presets?.find(p => p.name === active);
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
@@ -508,7 +541,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       ponytailEnabled: !!chatSettings.ponytailEnabled,
       ponytailLevel: chatSettings.ponytailLevel || "full",
       customPromptEnabled: !!chatSettings.customPromptEnabled,
-      customPrompt: chatSettings.customPrompt || "",
+      customPrompt: promptPreset?.system ?? chatSettings.customPrompt ?? "",
+      customPromptPairs: promptPreset?.pairs,
       reaAllowEnabled: !!chatSettings.reaAllowEnabled,
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,

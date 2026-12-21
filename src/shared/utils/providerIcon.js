@@ -17,6 +17,7 @@ const ICON_ALIASES = {
   "gemini-web": "gemini",
   "chatgpt-web": "openai",
   "gemini-web-ui": "gemini",
+  "chatgpt": "openai",
 };
 
 // Icon files are PNG by convention; vector logos are registered here by id so

@@ -37,22 +37,30 @@ function fakeAdapter() {
     run(sql, params = []) {
       state.queries.push({ sql, params });
       if (sql.startsWith("INSERT INTO apiKeys")) {
+        // v0.6.98 INSERT: id, key, keyHash, name, machineId, isActive,
+        // createdAt, accessRestricted, accessAllow, note, limitType,
+        // limitValue, limitReset, expiresAt
         state.rows.set(params[0], {
           id: params[0], key: params[1], keyHash: params[2], name: params[3],
           machineId: params[4], isActive: params[5], createdAt: params[6],
+          accessRestricted: params[7], accessAllow: params[8], note: params[9],
+          limitType: params[10], limitValue: params[11], limitReset: params[12],
+          expiresAt: params[13],
         });
         return { changes: 1 };
       }
       if (sql.startsWith("UPDATE apiKeys SET name")) {
-        // v0.5.99 UPDATE: name, machineId, isActive, budget×5,
-        // access×2 (upstream keyAccess), id
-        const row = state.rows.get(params[10]);
+        // v0.6.98 UPDATE: name, machineId, isActive, budget×5,
+        // access×2 (upstream keyAccess), note, limit×3, expiresAt, id
+        const row = state.rows.get(params[15]);
         if (!row) return { changes: 0 };
         Object.assign(row, {
           name: params[0], machineId: params[1], isActive: params[2],
           budgetType: params[3], budgetLimit: params[4], budgetWindow: params[5],
           softThresholdPct: params[6], hardBlock: params[7],
           accessRestricted: params[8], accessAllow: params[9],
+          note: params[10], limitType: params[11], limitValue: params[12],
+          limitReset: params[13], expiresAt: params[14],
         });
         return { changes: 1 };
       }

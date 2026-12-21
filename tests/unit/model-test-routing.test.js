@@ -7,7 +7,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/localDb", () => ({
   getApiKeys: mocks.getApiKeys,
+  getProviderNodes: async ({ type } = {}) => type === "openai-compatible"
+    ? [{ id: "openai-compatible-chat-test", prefix: "custom" }]
+    : [],
 }));
+
+vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => [] }));
 
 vi.mock("@/shared/utils/machineId", () => ({
   getConsistentMachineId: mocks.getConsistentMachineId,
@@ -42,6 +47,56 @@ describe("model test route kind routing", () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+  });
+
+  // Upstream v0.6.x selects a stored raw key for dashboard model tests. The
+  // fork (S7) stores NO raw keys — only hashes + a masked display value — so
+  // a stored key can never be offered as a credential. The same protective
+  // intent (a restricted key must not refuse a dashboard model test) holds via
+  // the unrestricted CLI-token header: the request authenticates as the local
+  // operator and no key material is ever sent.
+  it("passes a stored model ID test through CLI-token auth even when every stored key is restricted", async () => {
+    mocks.getApiKeys.mockResolvedValue([
+      { key: "sk-unrelated", isActive: true, access: { restricted: true, allow: ["openai/other"] } },
+      { key: "sk-inactive", isActive: false, access: { restricted: true, allow: ["custom/model"] } },
+      { key: "sk-compatible", isActive: true, access: { restricted: true, allow: ["custom/model"] } },
+    ]);
+    global.fetch.mockImplementation(async (_url, options) => options.headers["x-9r-cli-token"] === "cli-token"
+      ? Response.json({ choices: [{ message: { content: "OK" } }] })
+      : Response.json({ error: { message: "Model is not allowed" } }, { status: 403 }));
+    const { POST } = await import("../../src/app/api/models/test/route.js");
+    const response = await POST(new Request("http://localhost/api/models/test", {
+      method: "POST",
+      body: JSON.stringify({ model: "openai-compatible-chat-test/model" }),
+    }));
+    expect(await response.json()).toMatchObject({ ok: true });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("/api/v1/chat/completions"),
+      expect.objectContaining({ headers: expect.objectContaining({ "x-9r-cli-token": "cli-token" }) }),
+    );
+    // Masked display keys must never ride the Authorization header (S7).
+    const [ , options] = global.fetch.mock.calls.at(-1);
+    expect(options.headers.Authorization).toBeUndefined();
+  });
+
+  it("matches the chat context marker and still serves the test through CLI-token auth", async () => {
+    mocks.getApiKeys.mockResolvedValue([
+      { key: "sk-base", isActive: true, access: { restricted: true, allow: ["custom/model"] } },
+      { key: "sk-marker", isActive: true, access: { restricted: true, allow: ["custom/model[1m]"] } },
+    ]);
+    global.fetch.mockImplementation(async (_url, options) => options.headers["x-9r-cli-token"] === "cli-token"
+      ? Response.json({ choices: [{ message: { content: "OK" } }] })
+      : Response.json({ error: { message: "Model is not allowed" } }, { status: 403 }));
+    const { POST } = await import("../../src/app/api/models/test/route.js");
+    const response = await POST(new Request("http://localhost/api/models/test", {
+      method: "POST",
+      body: JSON.stringify({ model: "openai-compatible-chat-test/model[1m]" }),
+    }));
+    expect(await response.json()).toMatchObject({ ok: true });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("/api/v1/chat/completions"),
+      expect.objectContaining({ headers: expect.objectContaining({ "x-9r-cli-token": "cli-token" }) }),
+    );
   });
 
   it("routes image model tests to /api/v1/images/generations", async () => {

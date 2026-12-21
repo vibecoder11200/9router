@@ -53,7 +53,8 @@ function byApiKeyMapKey(rawKey, model, provider) {
   return `${keyVal}|${model}|${provider || "unknown"}`;
 }
 
-const PENDING_TIMEOUT_MS = 60 * 1000;
+const PENDING_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const ERROR_HIGHLIGHT_MS = 10 * 1000;
 const RING_CAP = 50;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
@@ -69,14 +70,14 @@ if (!global._statsEmitter) {
   global._statsEmitter = new EventEmitter();
   global._statsEmitter.setMaxListeners(50);
 }
-if (!global._pendingTimers) global._pendingTimers = {};
+if (!global._pendingGroups) global._pendingGroups = new Map();
 if (!global._recentRing) global._recentRing = { items: [], initialized: false };
 if (!global._connectionMapCache) global._connectionMapCache = { map: {}, ts: 0 };
 if (!global._statsEmitTimers) global._statsEmitTimers = { pending: null, update: null };
 
 const pendingRequests = global._pendingRequests;
 const lastErrorProvider = global._lastErrorProvider;
-const pendingTimers = global._pendingTimers;
+const pendingGroups = global._pendingGroups;
 const recentRing = global._recentRing;
 const connCache = global._connectionMapCache;
 const statsEmitTimers = global._statsEmitTimers;
@@ -196,95 +197,81 @@ async function calculateCost(provider, model, tokens) {
   }
 }
 
-// Force-stop deadline for one pending key: deletes the (model, connection)
-// slice entirely and emits a pending event so the SSE/UI sees the clear.
-function armPendingSafetyTimer(timerKey, modelKey, connectionId) {
-  clearTimeout(pendingTimers[timerKey]);
-  pendingTimers[timerKey] = setTimeout(() => {
-    delete pendingTimers[timerKey];
-    delete pendingRequests.byModel[modelKey];
-    if (connectionId && pendingRequests.byAccount[connectionId]?.[modelKey] > 0) {
-      delete pendingRequests.byAccount[connectionId][modelKey];
-      if (Object.keys(pendingRequests.byAccount[connectionId]).length === 0) {
-        delete pendingRequests.byAccount[connectionId];
-      }
+function adjustPending(counts, key, delta) {
+  const count = (counts[key] || 0) + delta;
+  if (count > 0) counts[key] = count;
+  else delete counts[key];
+}
+
+export function getActiveProviders() {
+  const providers = new Set();
+  for (const group of pendingGroups.values()) {
+    if (group.provider) providers.add(group.provider);
+  }
+  return [...providers];
+}
+
+export function trackPendingRequest(model, provider, connectionId, started, error = false) {
+  const key = JSON.stringify([connectionId, model, provider]);
+  let group = pendingGroups.get(key);
+  if (!started) {
+    // Legacy callers pair start/stop by account and model, not by handle.
+    const finish = group?.requests.values().next().value;
+    finish?.(error);
+    return;
+  }
+
+  if (!group) {
+    group = { provider, requests: new Set() };
+    pendingGroups.set(key, group);
+  }
+  const modelKey = provider ? `${model} (${provider})` : model;
+  const updateCounts = (delta) => {
+    adjustPending(pendingRequests.byModel, modelKey, delta);
+    if (connectionId) {
+      const counts = pendingRequests.byAccount[connectionId] ??= {};
+      adjustPending(counts, modelKey, delta);
+      if (!Object.keys(counts).length) delete pendingRequests.byAccount[connectionId];
     }
     scheduleStatsEvent("pending");
-  }, PENDING_TIMEOUT_MS);
+  };
+
+  const finish = (failed = false) => {
+    if (!group.requests.delete(finish)) return;
+    clearTimeout(timer);
+    if (failed && provider) {
+      lastErrorProvider.provider = provider.toLowerCase();
+      lastErrorProvider.ts = Date.now();
+      clearTimeout(lastErrorProvider.timer);
+      lastErrorProvider.timer = setTimeout(() => scheduleStatsEvent("pending"), ERROR_HIGHLIGHT_MS);
+      lastErrorProvider.timer.unref?.();
+    }
+    updateCounts(-1);
+    if (!group.requests.size) {
+      pendingGroups.delete(key);
+      statsEmitter.emit("activity");
+    }
+  };
+  const timer = setTimeout(finish, PENDING_IDLE_TIMEOUT_MS);
+  timer.unref?.();
+  group.requests.add(finish);
+  updateCounts(1);
+  if (group.requests.size === 1) statsEmitter.emit("activity");
+  return {
+    finish,
+    touch() {
+      if (group.requests.has(finish)) timer.refresh?.();
+    },
+  };
 }
 
-// Settle the safety timer after a decrement: siblings still counted → re-arm
-// a fresh force-stop deadline for them; last one out → drop the timer.
-function settleTimerAfterFinish(timerKey, modelKey, connectionId) {
-  if ((pendingRequests.byModel[modelKey] || 0) > 0) {
-    armPendingSafetyTimer(timerKey, modelKey, connectionId);
-  } else {
-    clearTimeout(pendingTimers[timerKey]);
-    delete pendingTimers[timerKey];
-  }
-}
-
+// Pre-track failure marker (fork mod): chatCore's translate-failure path fails
+// before a handle exists; mark the provider so the topology still shows the
+// error. Tracked requests mark inline in finish() (upstream behavior).
 export function markRequestError(provider) {
   if (!provider) return;
   lastErrorProvider.provider = provider.toLowerCase();
   lastErrorProvider.ts = Date.now();
-}
-
-export function trackPendingRequest(model, provider, connectionId, started, error = false) {
-  const modelKey = provider ? `${model} (${provider})` : model;
-  const timerKey = `${connectionId}|${modelKey}`;
-
-  // One atomic ±1 on both slices, clamped at 0 so a stray decrement can never
-  // drive a count negative.
-  const bump = (delta) => {
-    if (!pendingRequests.byModel[modelKey]) pendingRequests.byModel[modelKey] = 0;
-    pendingRequests.byModel[modelKey] = Math.max(0, pendingRequests.byModel[modelKey] + delta);
-    if (pendingRequests.byModel[modelKey] === 0) delete pendingRequests.byModel[modelKey];
-
-    if (connectionId) {
-      if (!pendingRequests.byAccount[connectionId]) pendingRequests.byAccount[connectionId] = {};
-      if (!pendingRequests.byAccount[connectionId][modelKey]) pendingRequests.byAccount[connectionId][modelKey] = 0;
-      pendingRequests.byAccount[connectionId][modelKey] = Math.max(0, pendingRequests.byAccount[connectionId][modelKey] + delta);
-      if (pendingRequests.byAccount[connectionId][modelKey] === 0) {
-        delete pendingRequests.byAccount[connectionId][modelKey];
-        if (Object.keys(pendingRequests.byAccount[connectionId]).length === 0) {
-          delete pendingRequests.byAccount[connectionId];
-        }
-      }
-    }
-  };
-
-  bump(started ? 1 : -1);
-
-  if (started) {
-    armPendingSafetyTimer(timerKey, modelKey, connectionId);
-    // Emit BEFORE returning the release closure: the start itself must notify
-    // the SSE/UI (the release closure only fires on finish, when the entry is
-    // already gone) or the topology never lights up while a request runs.
-    scheduleStatsEvent("pending");
-    // Per-request release token (the idempotent finish): concurrent same-key
-    // requests previously shared one global counter, so a double finish
-    // (flush + onDisconnect racing) or a finish attributed to the wrong
-    // request could underflow into a sibling's slot, hit zero, clear the
-    // safety timer, and strand the sibling wedged forever. Returning a
-    // release closure bound to THIS request makes finish one-shot.
-    let released = false;
-    return (releaseError = false) => {
-      if (released) return;
-      released = true;
-      bump(-1);
-      settleTimerAfterFinish(timerKey, modelKey, connectionId);
-      if (releaseError && provider) markRequestError(provider);
-      scheduleStatsEvent("pending");
-    };
-  }
-
-  // Legacy unscoped finish (unit tests, finish-without-start paths like the
-  // pre-track translate failure): decrement the shared counter once and
-  // settle the timer exactly like a release would.
-  settleTimerAfterFinish(timerKey, modelKey, connectionId);
-  if (error && provider) markRequestError(provider);
-  scheduleStatsEvent("pending");
 }
 
 // Single source of truth for the live active-request snapshot. Used by BOTH
@@ -357,7 +344,7 @@ export async function getActiveRequests() {
     })
     .slice(0, 20);
 
-  const errorProvider = (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "";
+  const errorProvider = (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "";
   return { activeRequests, recentRequests, errorProvider };
 }
 
@@ -555,7 +542,7 @@ export async function getUsageStats(period = "all") {
     // topology's active set flaps on every update event.
     activeRequests: buildActiveRequestsSnapshot(connectionMap),
     recentRequests,
-    errorProvider: (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
+    errorProvider: (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "",
   };
 
   // last10Minutes — query 10min window

@@ -1,6 +1,6 @@
 {
   "name": "9router-app",
-  "version": "0.6.97",
+  "version": "0.6.98",
   "description": "9Router web dashboard",
   "private": true,
   "engines": {
@@ -16,6 +16,7 @@
     "dev:bun": "bun --bun next dev --webpack --port 20127",
     "build:bun": "bun --bun next build --webpack",
     "start:bun": "bun ./.next/standalone/custom-server.js",
+    "icons:subset": "node scripts/build-icon-font.mjs",
     "cli:pack": "npm --prefix cli run pack:cli",
     "cli:publish": "npm --prefix cli run publish:cli"
   },
@@ -38,7 +39,7 @@
     "material-symbols": "^0.44.6",
     "monaco-editor": "^0.57.0",
     "next": "^16.4.6",
-    "node-forge": "^1.4.3",
+    "node-forge": "^1.4.4",
     "node-machine-id": "^1.1.12",
     "open": "^11.0.0",
     "ora": "^9.1.0",
@@ -58,7 +59,7 @@
     "@aws-sdk/credential-providers": "^3.1135.0",
     "ajv": "^8.17.1",
     "better-sqlite3": "^12.6.2",
-    "ws": "^8.18.0"
+    "ws": "^8.23.2"
   },
   "comment_better_sqlite3": "kept in optionalDependencies so npm install doesn't fail on systems without build tools — sql.js is used as fallback at runtime",
   "comment_aws_sdk_credential_providers": "kept in optionalDependencies (npm still installs these by default) and imported lazily in shared/awsCredentials.js — only AWS Bedrock connections using profile/SSO mode need it; static accessKeyId/secretAccessKey connections never load it",
@@ -69,15 +70,20 @@
     "eslint-config-next": "16.4.6",
     "playwright-core": "^1.62.1",
     "postcss": "^8.5.6",
+    "subset-font": "^2.10.0",
     "tailwindcss": "^4",
     "vitest": "^5.1.0",
-    "wreq-js": "^3.2.0"
+    "wreq-js": "^3.3.0"
   },
   "comment_vitest": "pinned to the 5.x line the suite is validated on (tests/vitest.config.js lives under tests/ — run `npx vitest run` from that directory so the @/ aliases resolve); npx alone floats majors and breaks vi.mock-in-it patterns (executor-proxy-forwarding) and fake-timer reuse (quota-auto-ping).",
   "overrides": {
-    "dompurify": "^3.4.17",
+    "cross-spawn": "^7.1.2",
+    "dompurify": "^3.5.1",
     "ip-address": "^10.7.4",
     "minimatch": "^11.0.1",
-    "brace-expansion": "^5.0.13"
+    "brace-expansion": "^5.0.13",
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.12"
+    }
   }
 }

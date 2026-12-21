@@ -20,11 +20,16 @@ describe("Codex settings refresh", () => {
     expect(cardSource).toContain("setCustomBaseUrl(baseUrl);");
   });
 
-  it("keeps an unmatched active URL in the custom endpoint slot", async () => {
+  it("keeps an unmatched active URL selected (v0.6.98 upstream picker rewrite)", async () => {
     const selectorSource = await readSource("../../src/app/(dashboard)/dashboard/cli-tools/components/BaseUrlSelect.js");
 
-    expect(selectorSource).toContain("if (current) {");
-    expect(selectorSource).toContain("setCustomInput(current);");
-    expect(selectorSource).toContain("onChange(current);");
+    // Upstream v0.6.x rewrote BaseUrlSelect into a modal picker: the old
+    // "unmatched URL lands in the custom input slot" (`if (current) {…}`)
+    // became "unmatched URL stays the selected value" — `desired` (the
+    // normalized active URL) is passed straight to onChange, and the display
+    // falls back to the raw value when no option label matches. Same invariant,
+    // new shape; asserting the fork's old source text would test nothing.
+    expect(selectorSource).toContain("onChange(match ? match.url : desired);");
+    expect(selectorSource).toContain('const displayValue = selected?.label || value || "Select endpoint";');
   });
 });
