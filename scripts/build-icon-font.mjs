@@ -47,6 +47,21 @@ function extractCandidates(source) {
   return candidates;
 }
 
+// Shared with the regression test so the scanned set and the committed font
+// can never drift apart silently.
+export async function collectCandidates(root = ROOT) {
+  const candidates = new Set();
+  for (const dir of SCAN_DIRS) {
+    for (const file of await listFiles(join(root, dir))) {
+      if (file.endsWith(".json")) continue;
+      for (const candidate of extractCandidates(await readFile(file, "utf8"))) {
+        candidates.add(candidate);
+      }
+    }
+  }
+  return candidates;
+}
+
 async function main() {
   const sourceBuffer = await readFile(SOURCE_FONT);
   const sourceTtf = await fontverter.convert(sourceBuffer, "truetype");
@@ -61,15 +76,7 @@ async function main() {
     glyphToCodepoints.get(glyph).push(codepoint);
   }
 
-  const candidates = new Set();
-  for (const dir of SCAN_DIRS) {
-    for (const file of await listFiles(join(ROOT, dir))) {
-      if (file.endsWith(".json")) continue;
-      for (const candidate of extractCandidates(await readFile(file, "utf8"))) {
-        candidates.add(candidate);
-      }
-    }
-  }
+  const candidates = await collectCandidates();
 
   const icons = new Map();
   for (const name of [...candidates].sort()) {
@@ -119,7 +126,10 @@ async function main() {
   );
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
