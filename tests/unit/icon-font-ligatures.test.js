@@ -49,4 +49,18 @@ describe("icon font subset", () => {
 
     expect(missing, "run `npm run icons:subset` to regenerate the committed font").toEqual([]);
   }, 60000);
+
+  it("covers the icons that come from public/donate.json", async () => {
+    const subset = await loadFont(SUBSET_FONT);
+    const donate = JSON.parse(await readFile(join(ROOT, "public/donate.json"), "utf8"));
+    const icons = [...new Set((donate.channels || []).map((channel) => channel.icon).filter(Boolean))];
+    expect(icons.length).toBeGreaterThan(0);
+
+    const missing = icons.filter((name) => {
+      const glyphs = glyphCount(subset.font, name);
+      return glyphs.length !== 1 || glyphs[0] === 0;
+    });
+
+    expect(missing, "run `npm run icons:subset` after editing public/donate.json").toEqual([]);
+  }, 60000);
 });

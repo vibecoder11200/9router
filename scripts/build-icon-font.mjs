@@ -8,7 +8,7 @@ import subsetFont from "subset-font";
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SOURCE_FONT = join(ROOT, "node_modules/material-symbols/material-symbols-outlined.woff2");
 const OUTPUT_FONT = join(ROOT, "src/app/fonts/material-symbols-outlined.woff2");
-const SCAN_DIRS = ["src", "open-sse/providers/registry", "open-sse/config"];
+const SCAN_DIRS = ["src", "open-sse/providers/registry", "open-sse/config", "public"];
 const FALLBACK_TEXT = "abcdefghijklmnopqrstuvwxyz_0123456789";
 const ICON_CLASS = "material-symbols-outlined";
 
@@ -47,16 +47,26 @@ function extractCandidates(source) {
   return candidates;
 }
 
+// Icon names that live in data rather than code (the donate channels in
+// public/donate.json). The shaping filter in main() drops anything that is
+// not a real ligature, so reading every "icon": "..." value is safe.
+function extractJsonIconNames(source) {
+  const candidates = new Set();
+  for (const match of source.matchAll(/"icon[A-Za-z]*"\s*:\s*"([a-z][a-z0-9_]*)"/g)) {
+    candidates.add(match[1]);
+  }
+  return candidates;
+}
+
 // Shared with the regression test so the scanned set and the committed font
 // can never drift apart silently.
 export async function collectCandidates(root = ROOT) {
   const candidates = new Set();
   for (const dir of SCAN_DIRS) {
     for (const file of await listFiles(join(root, dir))) {
-      if (file.endsWith(".json")) continue;
-      for (const candidate of extractCandidates(await readFile(file, "utf8"))) {
-        candidates.add(candidate);
-      }
+      const text = await readFile(file, "utf8");
+      const found = file.endsWith(".json") ? extractJsonIconNames(text) : extractCandidates(text);
+      for (const candidate of found) candidates.add(candidate);
     }
   }
   return candidates;
