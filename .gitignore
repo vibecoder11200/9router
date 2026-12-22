@@ -123,3 +123,8 @@ cookies.txt
 start-dev-silent.cjs
 debug.log
 .scratch/
+
+# Local work records and repro scratch dirs stay out of the published repo:
+# they carry VPS/LAN/Tailscale details and internal deployment notes.
+plans/
+repro-*/
