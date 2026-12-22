@@ -12,7 +12,7 @@ vi.mock("@/models", () => ({ getProviderConnectionById: async () => db.connectio
 
 import { resolveMiniMaxModels } from "../../open-sse/services/minimaxModels.js";
 import { buildModelsList } from "@/app/api/v1/models/route.js";
-import { GET as getDashboardModels } from "@/app/api/providers/[id]/models/route.js";
+import { discoverConnectionModels } from "@/lib/modelCatalog/discovery.js";
 
 const OPENAI = "https://api.minimax.io/v1/models";
 const ANTHROPIC = "https://api.minimax.io/anthropic/v1/models";
@@ -68,10 +68,8 @@ describe("MiniMax live discovery", () => {
     vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "MiniMax-Newly-Listed" }] }));
     const gateway = await buildModelsList(["llm"]);
     expect(gateway.some(({ id }) => id === "minimax/MiniMax-Newly-Listed")).toBe(true);
-    const req = new Request("http://localhost/api/providers/routes/models");
-    const reply = await getDashboardModels(req, { params: Promise.resolve({ id: "routes" }) });
-    expect(reply.status).toBe(200);
-    expect((await reply.json()).models.some(({ id }) => id === "MiniMax-Newly-Listed")).toBe(true);
+    const discovered = await discoverConnectionModels(db.connection);
+    expect(discovered.models.some(({ id }) => id === "MiniMax-Newly-Listed")).toBe(true);
     db.connection.providerSpecificData = { enabledModels: ["MiniMax-M4"] };
     const restricted = await buildModelsList(["llm"]);
     expect(restricted.some(({ id }) => id === "minimax/MiniMax-Newly-Listed")).toBe(false);

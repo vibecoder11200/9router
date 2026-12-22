@@ -1,6 +1,6 @@
 {
   "name": "9router",
-  "version": "0.6.98",
+  "version": "0.6.99",
   "description": "9Router CLI - Start and manage 9Router server",
   "bin": {
     "9router": "./cli.js"
@@ -25,7 +25,7 @@
   "dependencies": {
     "confbox": "^0.2.4",
     "enquirer": "^2.4.1",
-    "node-forge": "^1.4.4",
+    "node-forge": "^1.4.5",
     "node-machine-id": "^1.1.12",
     "react": "19.2.1",
     "react-dom": "19.2.1"
@@ -47,5 +47,8 @@
   "devDependencies": {
     "esbuild": "^0.25.12",
     "nodemon": "^3.1.14"
+  },
+  "overrides": {
+    "semver@7": "^7.8.6"
   }
 }

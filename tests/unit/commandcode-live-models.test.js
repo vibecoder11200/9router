@@ -64,14 +64,15 @@ afterEach(() => {
 
 // Imports must be dynamic so DATA_DIR is set before the DB layer loads.
 const originalDataDir = process.env.DATA_DIR;
-let GET;
+let discoverConnectionModels;
+let getProviderConnectionById;
 let createProviderConnection;
 
 beforeAll(async () => {
   process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "9router-commandcode-live-"));
   vi.resetModules();
-  ({ GET } = await import("@/app/api/providers/[id]/models/route.js"));
-  ({ createProviderConnection } = await import("@/models/index.js"));
+  ({ discoverConnectionModels } = await import("@/lib/modelCatalog/discovery.js"));
+  ({ createProviderConnection, getProviderConnectionById } = await import("@/models/index.js"));
 });
 
 afterAll(() => {
@@ -96,8 +97,10 @@ async function seedCommandCode(n) {
 }
 
 async function getModels(connectionId) {
-  const req = new Request(`http://localhost/api/providers/${connectionId}/models`);
-  return GET(req, { params: Promise.resolve({ id: connectionId }) });
+  const connection = await getProviderConnectionById(connectionId);
+  if (!connection) return { status: 404, json: async () => ({ error: "Connection not found" }) };
+  const result = await discoverConnectionModels(connection);
+  return { status: 200, json: async () => result };
 }
 
 describe("CommandCode catalog — live models reach the dashboard", () => {
@@ -152,7 +155,7 @@ describe("CommandCode catalog — failure handling", () => {
     stub.mode = "error";
     const conn = await seedCommandCode("e1");
     const res = await getModels(conn.id);
-    // The resolver falls back to the static catalog rather than failing the request.
+    // Discovery falls back to the static catalog rather than failing the request.
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.warning).toMatch(/no live models/i);

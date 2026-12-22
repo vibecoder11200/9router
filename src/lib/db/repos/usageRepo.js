@@ -45,6 +45,20 @@ function resolveApiKeyMeta(rawKey, apiKeyHashMap) {
   };
 }
 
+// Fork S7: usageHistory keeps the RAW presented key while apiKeys stores only
+// keyHash, so a keyId-scoped query cannot filter on apiKeys.key (it holds the
+// masked display value). Resolve the raw usage keys a hash owns by hashing the
+// distinct usage keys — same approach as getApiKeyPeriodUsage, and cheap
+// because an install has a handful of keys.
+async function rawUsageKeysForHash(db, keyHash) {
+  if (!keyHash) return [];
+  return db.all(`SELECT DISTINCT apiKey FROM usageHistory WHERE apiKey IS NOT NULL`)
+    .map((row) => row.apiKey)
+    .filter((raw) => {
+      try { return hashApiKey(String(raw).trim()) === keyHash; } catch { return false; }
+    });
+}
+
 // Internal byApiKey map-key format shared by the live-history and daily-summary
 // paths: `${rawKeyOrLocal}|${model}|${provider}`. Must stay in sync with
 // aggregateEntryToDay. Raw-key-based so distinct keys never collide.
@@ -56,6 +70,8 @@ function byApiKeyMapKey(rawKey, model, provider) {
 const PENDING_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const ERROR_HIGHLIGHT_MS = 10 * 1000;
 const RING_CAP = 50;
+const RECENT_REQUEST_LIMIT = 20;
+const IMAGE_GENERATION_ENDPOINT = /^\/(?:api\/)?v1\/images\/generations\/?$/;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 
@@ -322,30 +338,41 @@ export async function getActiveRequests() {
   const activeRequests = buildActiveRequestsSnapshot(connectionMap);
 
   await ensureRingInitialized();
-  const seen = new Set();
-  const recentRequests = [...recentRing.items]
-    .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-    .map((e) => {
-      const t = e.tokens || {};
-      return {
-        timestamp: e.timestamp, model: e.model, provider: e.provider || "",
-        promptTokens: t.prompt_tokens || t.input_tokens || 0,
-        completionTokens: t.completion_tokens || t.output_tokens || 0,
-        status: e.status || "ok",
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
+  const recentRequests = buildRecentRequests(
+    [...recentRing.items].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+  );
 
   const errorProvider = (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "";
   return { activeRequests, recentRequests, errorProvider };
+}
+
+function buildRecentRequests(rows) {
+  const seen = new Set();
+  const recent = [];
+  for (const row of rows) {
+    const { timestamp, model } = row;
+    const provider = row.provider || "";
+    const tokens = parseJson(row.tokens, {}) || {};
+    const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
+    const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
+
+    // Distinct image requests often have identical or missing token counts.
+    if (!IMAGE_GENERATION_ENDPOINT.test(row.endpoint)) {
+      if (promptTokens === 0 && completionTokens === 0) continue;
+      const minute = timestamp ? timestamp.slice(0, 16) : "";
+      const key = `${model}|${provider}|${promptTokens}|${completionTokens}|${minute}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+
+    recent.push({
+      timestamp, model, provider, promptTokens, completionTokens,
+      cachedTokens: tokens.cached_tokens || tokens.cache_read_input_tokens || 0,
+      status: row.status || "ok",
+    });
+    if (recent.length === RECENT_REQUEST_LIMIT) break;
+  }
+  return recent;
 }
 
 export async function saveRequestUsage(entry) {
@@ -364,7 +391,8 @@ export async function saveRequestUsage(entry) {
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
     db.transaction(() => {
-      const existing = db.get(
+      // Each image completion is already reported once, even when two finish in the same millisecond.
+      const existing = !IMAGE_GENERATION_ENDPOINT.test(entry.endpoint) && db.get(
         `SELECT id, endpoint FROM usageHistory
          WHERE timestamp = ?
            AND COALESCE(provider, '') = COALESCE(?, '')
@@ -476,10 +504,65 @@ function loadDaysInRange(adapter, maxDays) {
   return adapter.all(`SELECT dateKey, data FROM usageDaily WHERE dateKey >= ? ORDER BY dateKey ASC`, [cutoffKey]);
 }
 
-export async function getUsageStats(period = "all") {
+// Match the dashboard's local calendar days, except for the rolling 24h window.
+function usageStart(period) {
+  if (period === "all") return "";
+  if (period === "24h") return new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
+  const days = { today: 1, "7d": 7, "30d": 30, "60d": 60 }[period];
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - days + 1);
+  return start.toISOString();
+}
+
+export async function getKeyUsage(period = "7d", keyId = null) {
+  const db = await getAdapter();
+  const { getApiKeys, getApiKeyHashNameMap } = await import("./apiKeysRepo.js");
+  const [keys, apiKeyHashMap] = await Promise.all([getApiKeys(), getApiKeyHashNameMap()]);
+
+  // S7: usageHistory keys rows by the RAW presented key while apiKeys stores
+  // only keyHash, so the per-key report aggregates usage by hash instead of a
+  // raw-key SQL join. Unmatched usage (deleted keys, local calls) stays out,
+  // exactly like upstream's LEFT JOIN on a key that no longer exists.
+  const usageRows = db.all(
+    `SELECT apiKey, COUNT(id) AS requests,
+            COALESCE(SUM(promptTokens), 0) AS promptTokens,
+            COALESCE(SUM(completionTokens), 0) AS completionTokens,
+            COALESCE(SUM(cost), 0) AS cost, MAX(timestamp) AS lastUsed
+     FROM usageHistory WHERE timestamp >= ? GROUP BY apiKey`,
+    [usageStart(period)]
+  );
+  const byKeyId = new Map();
+  for (const row of usageRows) {
+    if (!row.apiKey) continue;
+    let hash = null;
+    try { hash = hashApiKey(String(row.apiKey).trim()); } catch { continue; }
+    const meta = apiKeyHashMap.get(hash);
+    if (!meta?.id) continue;
+    const agg = byKeyId.get(meta.id) || { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0, lastUsed: null };
+    agg.requests += row.requests || 0;
+    agg.promptTokens += row.promptTokens || 0;
+    agg.completionTokens += row.completionTokens || 0;
+    agg.cost += row.cost || 0;
+    if (row.lastUsed && (!agg.lastUsed || row.lastUsed > agg.lastUsed)) agg.lastUsed = row.lastUsed;
+    byKeyId.set(meta.id, agg);
+  }
+
+  // Unused keys still get a zeroed row, mirroring upstream's join.
+  return keys
+    .filter((k) => keyId === null || k.id === keyId)
+    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")) || String(a.id).localeCompare(String(b.id)))
+    .map((k) => ({
+      keyId: k.id,
+      keyName: k.name,
+      ...(byKeyId.get(k.id) || { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0, lastUsed: null }),
+    }));
+}
+
+export async function getUsageStats(period = "all", keyId = null) {
   const db = await getAdapter();
 
-  const [{ getProviderConnections }, { getApiKeyHashNameMap }, { getProviderNodes }] = await Promise.all([
+  const [{ getProviderConnections }, { getApiKeyHashNameMap, getApiKeys }, { getProviderNodes }] = await Promise.all([
     import("./connectionsRepo.js"),
     import("./apiKeysRepo.js"),
     import("./nodesRepo.js"),
@@ -507,42 +590,38 @@ export async function getUsageStats(period = "all") {
 
   let apiKeyHashMap = new Map();
   try { apiKeyHashMap = (await getApiKeyHashNameMap()) || apiKeyHashMap; } catch {}
+  let allApiKeys = [];
+  try { allApiKeys = await getApiKeys(); } catch (error) {
+    if (keyId !== null) throw error;
+  }
+
+  const selected = keyId === null ? null : allApiKeys.find((k) => k.id === keyId);
+  if (keyId !== null && !selected) return null;
+  // S7: the key row carries no raw key, so scope by the hash it resolves to.
+  const selectedHash = selected
+    ? [...apiKeyHashMap.entries()].find(([, meta]) => meta?.id === selected.id)?.[0] || null
+    : null;
+  const keyParams = selected ? await rawUsageKeysForHash(db, selectedHash) : [];
+  const keyScope = selected ? `apiKey IN (${keyParams.map(() => "?").join(", ") || "NULL"})` : "";
+  // Live pending/error state is global and cannot be attributed to one key.
+  const pending = selected ? { byAccount: {}, byModel: {} } : pendingRequests;
 
   // recentRequests from live history (last 100 entries enough for 20 deduped)
-  const recentRows = db.all(`SELECT timestamp, provider, model, tokens, status FROM usageHistory ORDER BY id DESC LIMIT 100`);
-  const seen = new Set();
-  const recentRequests = recentRows
-    .map((r) => {
-      const t = parseJson(r.tokens, {}) || {};
-      return {
-        timestamp: r.timestamp, model: r.model, provider: r.provider || "",
-        promptTokens: t.prompt_tokens || t.input_tokens || 0,
-        completionTokens: t.completion_tokens || t.output_tokens || 0,
-        cachedTokens: t.cached_tokens || t.cache_read_input_tokens || 0,
-        status: r.status || "ok",
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
+  const recentRows = db.all(`SELECT timestamp, provider, model, endpoint, tokens, status FROM usageHistory
+    ${selected ? `WHERE ${keyScope}` : ""} ORDER BY id DESC LIMIT 100`, keyParams);
+  const recentRequests = buildRecentRequests(recentRows);
 
   const stats = {
     totalRequests: 0,
     totalPromptTokens: 0, totalCompletionTokens: 0, totalCachedTokens: 0, totalCost: 0,
     byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
     last10Minutes: [],
-    pending: pendingRequests,
+    pending,
     // Same builder as the SSE quick push — the two messages must agree or the
     // topology's active set flaps on every update event.
-    activeRequests: buildActiveRequestsSnapshot(connectionMap),
+    activeRequests: selected ? [] : buildActiveRequestsSnapshot(connectionMap),
     recentRequests,
-    errorProvider: (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "",
+    errorProvider: !selected && (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "",
   };
 
   // last10Minutes — query 10min window
@@ -556,8 +635,8 @@ export async function getUsageStats(period = "all") {
     stats.last10Minutes.push(bucketMap[ts]);
   }
   const recent10 = db.all(
-    `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ?`,
-    [tenMinutesAgo.toISOString(), now.toISOString()]
+    `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? ${selected ? `AND ${keyScope}` : ""}`,
+    [tenMinutesAgo.toISOString(), now.toISOString(), ...keyParams]
   );
   for (const r of recent10) {
     const tt = new Date(r.timestamp).getTime();
@@ -570,7 +649,7 @@ export async function getUsageStats(period = "all") {
     }
   }
 
-  const useDailySummary = period !== "24h" && period !== "today";
+  const useDailySummary = !selected && period !== "24h" && period !== "today";
 
   if (useDailySummary) {
     const periodDays = { "7d": 7, "30d": 30, "60d": 60 };
@@ -697,18 +776,10 @@ export async function getUsageStats(period = "all") {
       if (stats.byEndpoint[endpointKey] && new Date(ts) > new Date(stats.byEndpoint[endpointKey].lastUsed)) stats.byEndpoint[endpointKey].lastUsed = ts;
     }
   } else {
-    // 24h / today: live history
-    let cutoff;
-    if (period === "today") {
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
-      cutoff = startOfDay.toISOString();
-    } else {
-      cutoff = new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
-    }
+    // Daily totals do not preserve the connection and endpoint for each key.
     const filtered = db.all(
-      `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?`,
-      [cutoff]
+      `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ? ${selected ? `AND ${keyScope}` : ""}`,
+      [usageStart(period), ...keyParams]
     );
 
     for (const r of filtered) {

@@ -5,6 +5,7 @@
  */
 
 import { resolveConnectionProxyConfig, isStrictProxyFailure } from "@/lib/network/connectionProxy";
+import { AG_HELIUM_DEFAULT } from "open-sse/config/models.js";
 import { getAntigravityUsage } from "open-sse/services/usage/google.js";
 import { emitAlert, EVENT_TYPES, SEVERITY } from "@/lib/alerts";
 import * as log from "../utils/logger.js";
@@ -89,6 +90,9 @@ export function getAntigravityModelQuota(quotas, model) {
   }
 
   // 2. Direct tier aliases if base model was passed
+  if (cleanModel === "gemini-helium" && quotas[AG_HELIUM_DEFAULT.id]) {
+    candidates.push(quotas[AG_HELIUM_DEFAULT.id]);
+  }
   if (cleanModel === "gemini-4-carbon" && quotas["gemini-4-carbon-high"]) {
     candidates.push(quotas["gemini-4-carbon-high"]);
   }

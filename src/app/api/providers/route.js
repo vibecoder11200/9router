@@ -1,3 +1,5 @@
+import { readProviderCatalogs } from "@/lib/db/repos/connectionsRepo.js";
+import { activeCatalogProviders, catalogModelsByProvider } from "@/shared/utils/selectableModels";
 import { NextResponse } from "next/server";
 import {
   getProviderConnections,
@@ -49,7 +51,7 @@ async function normalizeProxyPoolId(proxyPoolId) {
 }
 
 // GET /api/providers - List all connections
-export async function GET() {
+export async function GET(request) {
   try {
     const connections = await getProviderConnections();
 
@@ -83,7 +85,12 @@ export async function GET() {
       strikeBlocks = getStrikeBlockStates();
     } catch { }
 
-    return NextResponse.json({ connections: safeConnections, breakerStates, strikeBlocks });
+    const payload = { connections: safeConnections, breakerStates, strikeBlocks };
+    if (request?.url && new URL(request.url).searchParams.get("include") === "models") {
+      const catalogs = await readProviderCatalogs(activeCatalogProviders(connections));
+      payload.liveModels = catalogModelsByProvider(catalogs);
+    }
+    return NextResponse.json(payload);
   } catch (error) {
     console.log("Error fetching providers:", error);
     return NextResponse.json({ error: "Failed to fetch providers" }, { status: 500 });

@@ -20,6 +20,7 @@ import { getGrokCliUsage } from "./usage/grok-cli.js";
 import { getOpenCodeGoUsage } from "./usage/opencode-go.js";
 import { getKimiUsage } from "./usage/kimi.js";
 import { getDeepseekUsage } from "./usage/deepseek.js";
+import { getOpenRouterUsage } from "./usage/openrouter.js";
 import { getNewApiBalanceUsage } from "./usage/newapi.js";
 import { getOrcarouterUsage } from "./usage/orcarouter.js";
 import { getOpenCodeZenUsage } from "./usage/opencode-zen.js";
@@ -93,7 +94,7 @@ const USAGE_HANDLERS = {
   }),
   orcarouter: (c) => getOrcarouterUsage(c.apiKey, c.proxyOptions),
   groq: (c) => getGroqUsage(c.apiKey, c.proxyOptions),
-
+  openrouter: (c) => getOpenRouterUsage(c.apiKey || c.accessToken, c.proxyOptions),
   zed: (c) => getZedUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   "xiaomi-mimo": (c) => getXiaomiMimoUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   commandcode: (c) => getCommandCodeUsage(c.apiKey, c.proxyOptions),

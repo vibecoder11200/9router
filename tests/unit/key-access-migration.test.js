@@ -64,9 +64,9 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     // The schema bump took the pre-change safety backup.
     const { SCHEMA_VERSION } = await import("@/lib/db/schema.js");
     const backups = fs.readdirSync(path.join(tempDir, "db", "backups"));
-    // Fork: SCHEMA_VERSION was at 6 before this migration (upstream bumped 1→2
-    // there), so the fork backup dir is schema-1-to-7 (legacy v1 db → v7).
-    expect(backups.some((d) => d.startsWith("schema-1-to-7"))).toBe(true);
+    // Fork: the thinkingCache table bumped the fork schema to 8, so the backup
+    // dir is schema-1-to-8 (legacy v1 db → current).
+    expect(backups.some((d) => d.startsWith("schema-1-to-8"))).toBe(true);
     expect(backups.some((d) => d.startsWith(`schema-1-to-${SCHEMA_VERSION}`))).toBe(true);
   });
 

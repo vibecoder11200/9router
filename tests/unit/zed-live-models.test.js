@@ -76,13 +76,16 @@ afterEach(() => {
 // Imports must be dynamic so DATA_DIR is set before the DB layer loads.
 const originalDataDir = process.env.DATA_DIR;
 let GET;
+let POST;
 let createProviderConnection;
+let getAdapter;
 
 beforeAll(async () => {
   process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "9router-zed-live-"));
   vi.resetModules();
-  ({ GET } = await import("@/app/api/providers/[id]/models/route.js"));
+  ({ GET, POST } = await import("@/app/api/providers/[id]/models/route.js"));
   ({ createProviderConnection } = await import("@/models/index.js"));
+  ({ getAdapter } = await import("@/lib/db/driver.js"));
 });
 
 afterAll(() => {
@@ -105,6 +108,15 @@ async function seedZed(n) {
 async function getModels(connectionId) {
   const req = new Request(`http://localhost/api/providers/${connectionId}/models`);
   return GET(req, { params: Promise.resolve({ id: connectionId }) });
+}
+
+// Zed catalogs are cached per provider, so a forced refresh is the only way to
+// observe what the resolver returns right now. Drop the saved copy first.
+async function refreshModels(connectionId) {
+  const db = await getAdapter();
+  db.run("DELETE FROM kv WHERE scope = ?", ["providerModels"]);
+  const req = new Request(`http://localhost/api/providers/${connectionId}/models`);
+  return POST(req, { params: Promise.resolve({ id: connectionId }) });
 }
 
 describe("criterion 1+2 — active connection + live catalog → models with metadata", () => {
@@ -139,7 +151,7 @@ describe("criterion 4b — empty catalog → explicit warning", () => {
   it("returns warning instead of silent zero", async () => {
     stub.mode = "empty";
     const conn = await seedZed("m3");
-    const res = await getModels(conn.id);
+    const res = await refreshModels(conn.id);
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.models).toEqual([]);
@@ -151,7 +163,7 @@ describe("criterion 5 — resolver failure → useful warning, no crash", () => 
   it("returns 200 with warning text", async () => {
     stub.mode = "error";
     const conn = await seedZed("m4");
-    const res = await getModels(conn.id);
+    const res = await refreshModels(conn.id);
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.models).toEqual([]);

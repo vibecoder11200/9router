@@ -35,6 +35,15 @@ vi.mock("@/lib/localDb", () => ({
   updateProviderConnection: mocks.updateProviderConnection,
 }));
 
+// The dashboard route serves the cached provider catalog; delegate that cache
+// to live discovery so the route's own prefixing stays under test.
+vi.mock("@/lib/modelCatalog/sync.js", async () => {
+  const discovery = await import("../../src/lib/modelCatalog/discovery.js");
+  return {
+    getProviderCatalog: async () =>
+      discovery.discoverConnectionModels(await mocks.getProviderConnectionByIdFromModels()),
+  };
+});
 vi.mock("@/lib/network/connectionProxy", () => ({
   resolveConnectionProxyConfig: mocks.resolveConnectionProxyConfig,
   // Fork export: the fork's testUtils/models route guard against strict-pool

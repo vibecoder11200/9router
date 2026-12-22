@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import REGISTRY from "../../open-sse/providers/registry/index.js";
 import { PROVIDERS, PROVIDER_MODELS } from "../../open-sse/providers/index.js";
-import { PROVIDER_MODELS_CONFIG } from "../../src/app/api/providers/[id]/models/route.js";
+import { PROVIDER_MODELS_CONFIG } from "../../src/lib/modelCatalog/discovery.js";
 import { USAGE_SUPPORTED_PROVIDERS, USAGE_APIKEY_PROVIDERS } from "../../src/shared/constants/providers.js";
 import { FILTERS } from "../../src/app/api/providers/suggested-models/filters.js";
 
