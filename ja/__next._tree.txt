@@ -1,0 +1,4 @@
+:HL["/9router/_next/static/chunks/012s25p1k06ql.css","style"]
+2:[["children",{"s":"__PAGE__","h":160}]]
+1:[["children",{"s":{"n":"lang","t":"d","k":"ja","s":[]},"h":131168,"c":"$Q2"}]]
+0:{"b":"M0VXLGJiMNZRrLdfzy-T2","t":{"t":{"s":"","h":262224,"c":"$Q1"}}}
