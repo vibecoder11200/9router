@@ -129,7 +129,7 @@ describe("peer header trust", () => {
     }
   );
 
-  it.each(["::ffff:10.204.111.34", "2001:db8::1", "[2001:db8::1]", "10.204.111.34"])(
+  it.each(["::ffff:198.51.100.7", "2001:db8::1", "[2001:db8::1]", "198.51.100.7"])(
     "refuses %s as a peer",
     async (peerIp) => {
       const response = await proxy(request("/api/v1/models", {
@@ -145,7 +145,7 @@ describe("peer header trust", () => {
   it("still refuses a stamped non-loopback peer IP", async () => {
     const response = await proxy(request("/api/v1/models", {
       host: "localhost:20128",
-      "x-9r-real-ip": "10.204.111.34",
+      "x-9r-real-ip": "198.51.100.7",
       "x-9r-peer-token": PEER_TOKEN,
     }));
 
