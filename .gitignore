@@ -128,3 +128,6 @@ debug.log
 # they carry VPS/LAN/Tailscale details and internal deployment notes.
 plans/
 repro-*/
+
+# One-off provider probe scripts kept at the repo root.
+/oc-*-probe.mjs
